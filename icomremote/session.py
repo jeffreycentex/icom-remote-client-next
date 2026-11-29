@@ -58,6 +58,7 @@ DEFAULT_PTT_TIMEOUT = 180.0
 MOD_SETTINGS = {"data_mod": ("DATA MOD", "data_mod"),        # label, key in civ.MODELS
                 "data_off_mod": ("DATA OFF MOD", "data_off_mod")}
 FENCE_SECONDS = 1.5
+CIV_PACING = 0.005                  # minimum spacing between CI-V TX frames (s)
 CIV_ANSWER_TIMEOUT = 1.0
 READ_LOST_AFTER = 0.5               # a state read unanswered this long is written off (RTT is ~50 ms)
 MENU_READ_TRIES = 2
@@ -166,6 +167,9 @@ class RadioSession:
         # as "an older read's" (PTT refused: did not confirm its DATA mode).
         self._pending_reads = {g: collections.deque() for g in civ.READ_GROUPS}
         self._fence = {}
+        self._civ_tx_queue = collections.deque()
+        self._civ_tx_timer = None
+        self._civ_last_tx = 0.0
         self._keying = False             # key-down requested, waiting for the DATA check
         # Desired PTT, ownership, timers and actual keying belong to the session
         # loop. Public PTT calls synchronously submit to that owner.
@@ -419,6 +423,7 @@ class RadioSession:
             else:
                 self._unkey()
             self._close_tx_sources()
+            self._clear_civ_queue()
             self.power = None
             self.dsp.clear()
             self._rec_gap_pending = True
@@ -516,7 +521,7 @@ class RadioSession:
                     if not self._tuning:
                         self._tx_civ(civ.read_tuner(addr))
                 rtt = self._control.rtt if self._control else 0.0
-                for st in (self._serial, self._audio):
+                for st in (self._control, self._serial, self._audio):
                     if st is not None:
                         st.rx.rtt = rtt
         except asyncio.CancelledError:
@@ -674,8 +679,29 @@ class RadioSession:
                 # and for items a mode doesn't have (1A 03 in FM).
                 log.debug("radio answered NG to a CI-V command")
 
-    def _tx_civ(self, frame):
-        """Loop thread: send a CI-V frame, counting reads per group."""
+    def _clear_civ_queue(self):
+        self._civ_tx_queue.clear()
+        if self._civ_tx_timer is not None:
+            self._civ_tx_timer.cancel()
+            self._civ_tx_timer = None
+
+    def _send_civ_now(self, frame):
+        if self._serial is None or self._serial.closed:
+            return
+        self._civ_last_tx = time.monotonic()
+        self._serial.send_civ(frame)
+
+    def _drain_civ_queue(self):
+        self._civ_tx_timer = None
+        if not self._civ_tx_queue or self._serial is None or self._serial.closed:
+            return
+        frame = self._civ_tx_queue.popleft()
+        self._send_civ_now(frame)
+        if self._civ_tx_queue and self._loop is not None:
+            self._civ_tx_timer = self._loop.call_later(CIV_PACING, self._drain_civ_queue)
+
+    def _tx_civ(self, frame, urgent=False):
+        """Loop thread: send a CI-V frame (paced), counting reads per group."""
         if self._serial is None or self._serial.closed:
             return
         g = civ.read_group(frame)
@@ -685,7 +711,21 @@ class RadioSession:
             self._pending_reads[g].append(time.monotonic())
         elif len(frame) == 7 and frame[4] == 0x1C and frame[5] == 0x01:
             self._tuner_reads += 1
-        self._serial.send_civ(frame)
+        is_ptt = len(frame) == 8 and frame[4] == 0x1C and frame[5] == 0x00
+        if urgent or is_ptt:
+            if is_ptt and frame[6] == 0x01:
+                # Never let a queued freq/mode command go out after PTT keys.
+                self._clear_civ_queue()
+            self._send_civ_now(frame)
+            return
+        now = time.monotonic()
+        if not self._civ_tx_queue and now - self._civ_last_tx >= CIV_PACING:
+            self._send_civ_now(frame)
+            return
+        self._civ_tx_queue.append(frame)
+        if self._civ_tx_timer is None and self._loop is not None:
+            delay = max(0.0, self._civ_last_tx + CIV_PACING - now)
+            self._civ_tx_timer = self._loop.call_later(delay, self._drain_civ_queue)
 
     def _expire_reads(self, g):
         """Write off reads of group g that got no answer in READ_LOST_AFTER."""
@@ -709,7 +749,7 @@ class RadioSession:
             st = replace(st, **{f: getattr(self.rig, f) for f in civ.READ_GROUPS[g]})
         return st
 
-    async def _civ_ask(self, frame, match, timeout=CIV_ANSWER_TIMEOUT, attempts=2):
+    async def _civ_ask(self, frame, match, timeout=CIV_ANSWER_TIMEOUT, attempts=2, urgent=False):
         """Send a CI-V frame and wait for the first decoded event match(kind, value)
         accepts. Returns (kind, value) or None. Loop thread only.
 
@@ -734,7 +774,7 @@ class RadioSession:
             entry = (own, fut)
             self._civ_waiters.append(entry)
             try:
-                self._tx_civ(frame)
+                self._tx_civ(frame, urgent=urgent)
                 return await asyncio.wait_for(fut, timeout)
             except asyncio.TimeoutError:
                 continue
@@ -852,8 +892,10 @@ class RadioSession:
                          % (civ_mode + ("-D" if data else "")))
         a = self.civ_address
         st = replace(self.rig, mode=civ_mode, data=bool(data), filter=filt, if_width_index=-1)
-        frames = [civ.set_mode(a, civ_mode, filt), civ.set_data_mode(a, data, filt),
-                  civ.read_mode(a), civ.read_data_mode(a)]
+        frames = [civ.set_mode(a, civ_mode, filt)]
+        if bool(data) or self.rig.data or not self.rig.mode:
+            frames.append(civ.set_data_mode(a, data, filt))
+        frames.extend([civ.read_mode(a), civ.read_data_mode(a)])
         if civ_mode != "FM":
             frames.append(civ.read_if_width(a))
         return self._apply(st, frames)
@@ -902,10 +944,14 @@ class RadioSession:
             if name in ("position", "width") and not self.dsp.get("manual_notch"):
                 raise ValueError("Select Manual Notch first")
             changes = [(name, value)]
-        for key, setting in changes:
-            self._tx_civ(civ.dsp_frame(self.civ_address, key, setting))
-        for key, _ in changes:
-            self._tx_civ(civ.dsp_frame(self.civ_address, key))
+        a = self.civ_address
+
+        def _send():
+            for key, setting in changes:
+                self._tx_civ(civ.dsp_frame(a, key, setting))
+            for key, _ in changes:
+                self._tx_civ(civ.dsp_frame(a, key))
+        self._loop.call_soon_threadsafe(_send)
 
     # ------------------------------------------------------------------ PTT
     # Safety rules
@@ -1114,7 +1160,7 @@ class RadioSession:
             await asyncio.sleep(0.05)        # DATA MOD switch to LAN still running
         if not self._keying:
             return
-        r = await self._civ_ask(civ.read_data_mode(a), lambda k, v: k == "reply" and v == "data")
+        r = await self._civ_ask(civ.read_data_mode(a), lambda k, v: k == "reply" and v == "data", urgent=True)
         if not self._keying:                 # unkeyed or disconnected meanwhile
             return
         self._keying = False
@@ -1333,8 +1379,8 @@ class RadioSession:
     def stop_low_tune(self):
         if self.low_tuning:
             self._low_tune_stop = True
-            if self._low_tune_keyed:
-                self._tx_civ(civ.set_ptt(self.civ_address, False))
+            if self._low_tune_keyed and self._loop is not None:
+                self._loop.call_soon_threadsafe(self._tx_civ, civ.set_ptt(self.civ_address, False))
 
     async def _run_low_tune(self, powered):
         a = self.civ_address
@@ -1439,8 +1485,14 @@ class RadioSession:
         self._require_on()
         if not civ.has_tuner(self._model) or self.low_tuning or self.mod_change_active or self.ptt or self.tx or self._keyed:
             raise PttRefused("Tuner switching requires receive and a supported tuner")
-        self._tx_civ(civ.set_tuner(self.civ_address, civ.TUNER_ON if enabled else civ.TUNER_OFF))
-        self._tx_civ(civ.read_tuner(self.civ_address))
+        val = civ.TUNER_ON if enabled else civ.TUNER_OFF
+        self.tuner = val
+        a = self.civ_address
+
+        def _send():
+            self._tx_civ(civ.set_tuner(a, val))
+            self._tx_civ(civ.read_tuner(a))
+        self._loop.call_soon_threadsafe(_send)
 
     @session_command
     def configure_receive_dsp(self, **settings):

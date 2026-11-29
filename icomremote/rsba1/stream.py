@@ -175,8 +175,15 @@ class UdpStream(asyncio.DatagramProtocol):
                               % (self.name, self.host, self.port))
         self.remote_sid = int.from_bytes(r[8:12], "big")
         self.got_remote_sid = True
-        self.send_twice(P.control(P.T_ARE_YOU_READY, 1, self.local_sid, self.remote_sid))
-        await self.expect(lambda d: len(d) == 16 and d[4] == P.T_ARE_YOU_READY, EXPECT_TIMEOUT)
+        for attempt in range(HANDSHAKE_ATTEMPTS):
+            self.send_twice(P.control(P.T_ARE_YOU_READY, 1, self.local_sid, self.remote_sid))
+            r = await self.expect(lambda d: len(d) == 16 and d[4] == P.T_ARE_YOU_READY,
+                                  EXPECT_TIMEOUT, raise_on_timeout=False)
+            if r is not None:
+                break
+            log.info("%s: no answer to are-you-ready (attempt %d)", self.name, attempt + 1)
+        else:
+            raise StreamError("%s: timeout waiting for the radio's are-you-ready answer" % self.name)
         log.debug("%s: handshake done, sids local=%08x remote=%08x",
                   self.name, self.local_sid, self.remote_sid)
 

@@ -8,7 +8,7 @@ import time
 from . import packets as P
 from .passcode import encode as encode_credential
 from .seqbuf import ReorderBuffer
-from .stream import StreamError, UdpStream
+from .stream import HANDSHAKE_ATTEMPTS, StreamError, UdpStream
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +37,42 @@ class SessionInfo:
         return self.capabilities.civ_address if self.capabilities else None
 
 
-class ControlStream(UdpStream):
+class _ReceivingStream(UdpStream):
+    """Adds an RX reorder buffer driven by the event loop."""
+
+    def __init__(self, name, host, port, **kw):
+        super().__init__(name, host, port, **kw)
+        self.rx = ReorderBuffer(RX_HOLD)
+        self._rx_timer = None
+
+    def _rx_add(self, seq, d):
+        self.rx.add(seq, d)
+        self._rx_poll()
+
+    def _rx_poll(self):
+        if self._rx_timer is not None:
+            self._rx_timer.cancel()
+            self._rx_timer = None
+        ready, request, deadline = self.rx.poll(time.monotonic())
+        if request is not None:
+            log.debug("%s: requesting retransmit #%d-#%d", self.name, request[0], request[1])
+            self.request_retransmit(*request)
+        for seq, d in ready:
+            self.deliver(seq, d)
+        if deadline is not None and not self.closed:
+            self._rx_timer = self._loop.call_at(
+                self._loop.time() + max(0.0, deadline - time.monotonic()), self._rx_poll)
+
+    def deliver(self, seq, d):
+        pass
+
+    def close(self):
+        if self._rx_timer is not None:
+            self._rx_timer.cancel()
+        super().close()
+
+
+class ControlStream(_ReceivingStream):
     def __init__(self, host, port, user, password, serial_port, audio_port,
                  sample_rate=48000, tx_buffer_ms=300, **kw):
         super().__init__("control", host, port, **kw)
@@ -71,10 +106,18 @@ class ControlStream(UdpStream):
 
         user_enc = encode_credential(self.user)
         pass_enc = encode_credential(self.password)
-        self.send_tracked(P.login(self.local_sid, self.remote_sid, self._next_inner(),
-                                  os.urandom(2), user_enc, pass_enc))
-        r = await self.expect(lambda d: len(d) == P.LEN_LOGIN_REPLY and d[:6] == b"\x60\x00\x00\x00\x00\x00",
-                              2.0)
+        token = os.urandom(2)
+        for attempt in range(HANDSHAKE_ATTEMPTS):
+            self.send_tracked(P.login(self.local_sid, self.remote_sid, self._next_inner(),
+                                      token, user_enc, pass_enc))
+            r = await self.expect(
+                lambda d: len(d) == P.LEN_LOGIN_REPLY and d[:6] == b"\x60\x00\x00\x00\x00\x00",
+                2.0, raise_on_timeout=False)
+            if r is not None:
+                break
+            log.info("control: no answer to login (attempt %d)", attempt + 1)
+        else:
+            raise StreamError("control: timeout waiting for login reply")
         if r[48:52] == b"\xff\xff\xff\xfe":
             raise AuthError("invalid username/password")
         log.info("login accepted")
@@ -109,9 +152,19 @@ class ControlStream(UdpStream):
             self.serial_port, self.audio_port, self.tx_buffer_ms))
 
     def handle(self, d):
+        if len(d) >= 16 and d[4] == P.T_DATA:
+            self._rx_add(int.from_bytes(d[6:8], "little"), d)
+            return
+        if len(d) == 16 and d[4] in (P.T_I_AM_HERE, P.T_ARE_YOU_READY):
+            return                        # duplicate handshake answers (the radio sends them twice)
+        log.debug("control: unhandled %d-byte packet %s", len(d), P.hexdump(d))
+
+    def deliver(self, seq, d):
         n = len(d)
         if P.is_idle(d):
             return
+        if n == P.LEN_LOGIN_REPLY and d[:6] == b"\x60\x00\x00\x00\x00\x00":
+            return                        # duplicate login reply
         if n == P.LEN_AUTH and d[:6] == b"\x40\x00\x00\x00\x00\x00":
             if self._reauth_reply is not None and not self._reauth_reply.done():
                 self._reauth_reply.set_result(True)
@@ -140,8 +193,6 @@ class ControlStream(UdpStream):
         if n == P.LEN_CONNINFO and d[:6] == b"\x90\x00\x00\x00\x00\x00":
             self._on_conninfo(d)
             return
-        if n == 16 and d[4] in (P.T_I_AM_HERE, P.T_ARE_YOU_READY):
-            return                        # duplicate handshake answers (the radio sends them twice)
         log.debug("control: unhandled %d-byte packet %s", n, P.hexdump(d))
 
     def _on_conninfo(self, d):
@@ -194,41 +245,6 @@ class ControlStream(UdpStream):
         self.close()
 
 
-class _ReceivingStream(UdpStream):
-    """Adds an RX reorder buffer driven by the event loop."""
-
-    def __init__(self, name, host, port, **kw):
-        super().__init__(name, host, port, **kw)
-        self.rx = ReorderBuffer(RX_HOLD)
-        self._rx_timer = None
-
-    def _rx_add(self, seq, d):
-        self.rx.add(seq, d)
-        self._rx_poll()
-
-    def _rx_poll(self):
-        if self._rx_timer is not None:
-            self._rx_timer.cancel()
-            self._rx_timer = None
-        ready, request, deadline = self.rx.poll(time.monotonic())
-        if request is not None:
-            log.debug("%s: requesting retransmit #%d-#%d", self.name, request[0], request[1])
-            self.request_retransmit(*request)
-        for seq, d in ready:
-            self.deliver(seq, d)
-        if deadline is not None and not self.closed:
-            self._rx_timer = self._loop.call_at(
-                self._loop.time() + max(0.0, deadline - time.monotonic()), self._rx_poll)
-
-    def deliver(self, seq, d):
-        pass
-
-    def close(self):
-        if self._rx_timer is not None:
-            self._rx_timer.cancel()
-        super().close()
-
-
 class SerialStream(_ReceivingStream):
     def __init__(self, host, port, on_civ, **kw):
         super().__init__("serial", host, port, **kw)
@@ -252,9 +268,9 @@ class SerialStream(_ReceivingStream):
         self.send_tracked(P.serial_data(self.local_sid, self.remote_sid, self._next_inner(), frame))
 
     def handle(self, d):
-        # Idle packets share the sequence space with CI-V data, so both go
-        # through the reorder buffer.
-        if P.is_idle(d) or P.is_serial_data(d):
+        # All T_DATA packets share the sequence space, so all go through the
+        # reorder buffer (even unexpected frames must advance it).
+        if len(d) >= 16 and d[4] == P.T_DATA:
             self._rx_add(int.from_bytes(d[6:8], "little"), d)
 
     def deliver(self, seq, d):

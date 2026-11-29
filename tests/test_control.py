@@ -85,6 +85,17 @@ class TestControl(_Base):
         self.session.set_filter(3)
         self.assertTrue(wait_for(lambda: self.radio.filt == 3 and self.session.rig.width_hz == 7000))
 
+    def test_non_data_mode_switch(self):
+        # Radio starts in plain USB (data=False); switching to LSB and FM
+        # should not require turning DATA off again.
+        self.session.set_mode("LSB", False, 1)
+        self.assertTrue(wait_for(lambda: self.radio.mode == 0x00 and not self.radio.data))
+        self.assertTrue(wait_for(lambda: self.session.rig.mode_label == "LSB"))
+        self.session.set_mode("FM", False, 2)
+        self.assertTrue(wait_for(lambda: self.radio.mode == 0x05 and not self.radio.data))
+        self.assertTrue(wait_for(lambda: self.session.rig.mode_label == "FM"
+                                 and self.session.rig.width_hz == 10000))
+
     def test_disconnected_raises(self):
         self.session.disconnect()
         with self.assertRaises(NotConnected):

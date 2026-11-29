@@ -262,5 +262,69 @@ class TestCiv(unittest.TestCase):
         self.assertAlmostEqual(civ.swr(80), 2.0)
 
 
+class TestStreamReorder(unittest.TestCase):
+    def _make_stream(self, cls, *args):
+        import asyncio
+        loop = asyncio.new_event_loop()
+        sent = []
+
+        class _Transport:
+            def sendto(self, data):
+                sent.append(bytes(data))
+
+            def close(self):
+                pass
+
+        s = cls(*args)
+        s._loop = loop
+        s.transport = _Transport()
+        s.local_sid = 1
+        s.remote_sid = 2
+        return s, sent, loop
+
+    def test_control_stream_reorders_and_requests_retransmit(self):
+        from icomremote.rsba1.streams import ControlStream
+        s, sent, loop = self._make_stream(ControlStream, "127.0.0.1", 50001, "u", "p", 50002, 50003)
+        try:
+            idle1 = P.set_seq(P.control(P.T_DATA, 0, 2, 1), 1)
+            caps2 = P.set_seq(IC705_CAPS, 2)
+            auth3 = bytearray(P.LEN_AUTH)
+            auth3[0:6] = b"\x40\x00\x00\x00\x00\x00"
+            auth3[21] = 0x05
+            auth3 = P.set_seq(bytes(auth3), 3)
+
+            s.datagram_received(idle1, ("127.0.0.1", 50001))
+            s.datagram_received(auth3, ("127.0.0.1", 50001))
+            # Gap at seq 2: auth3 must wait, and a retransmit request for #2 is sent.
+            self.assertFalse(s._auth_ok)
+            self.assertTrue(any(P.is_retransmit_request(p) for p in sent))
+
+            s.datagram_received(caps2, ("127.0.0.1", 50001))
+            self.assertIsNotNone(s.capabilities)
+            self.assertTrue(s._auth_ok)
+        finally:
+            s.close()
+            loop.close()
+
+    def test_serial_stream_tracks_unexpected_tdata(self):
+        from icomremote.rsba1.streams import SerialStream
+        received = []
+        s, sent, loop = self._make_stream(SerialStream, "127.0.0.1", 50002, received.append)
+        try:
+            idle1 = P.set_seq(P.control(P.T_DATA, 0, 2, 1), 1)
+            open2 = P.set_seq(P.serial_open_close(2, 1, 0, False), 2)
+            civ_frame = civ.read_freq(0xB6)
+            data3 = P.set_seq(P.serial_data(2, 1, 1, civ_frame), 3)
+
+            s.datagram_received(idle1, ("127.0.0.1", 50002))
+            s.datagram_received(open2, ("127.0.0.1", 50002))
+            s.datagram_received(data3, ("127.0.0.1", 50002))
+            self.assertEqual(received, [civ_frame])
+            self.assertFalse(any(P.is_retransmit_request(p) for p in sent))
+        finally:
+            s.close()
+            loop.close()
+
+
 if __name__ == "__main__":
     unittest.main()
