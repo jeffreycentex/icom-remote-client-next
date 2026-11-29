@@ -373,9 +373,6 @@ class RadioSession:
             self._emit("radio", {"name": info.radio_name, "civ_address": addr,
                                  "reported_civ": info.civ_address,
                                  "audio": info.capabilities.audio_name if info.capabilities else ""})
-            self._set_connected(True)
-            self._status("Connected to %s (%s, CI-V %02Xh)" % (spec.label(), info.radio_name, addr))
-
             for f in (civ.read_freq(addr), civ.read_mode(addr), civ.read_data_mode(addr),
                       civ.read_if_width(addr), civ.read_ptt(addr), civ.read_rf_power(addr),
                       civ.read_tuner(addr)):
@@ -385,10 +382,11 @@ class RadioSession:
             self._last_civ_rx = 0.0
             r = await self._civ_ask(civ.read_freq(addr), lambda k, v: k == "reply" and v == "freq",
                                     timeout=1.5, attempts=2)
+            self._set_power("on" if r is not None else "standby")
+            self._set_connected(True)
+            self._status("Connected to %s (%s, CI-V %02Xh)" % (spec.label(), info.radio_name, addr))
             if r is not None:
                 await self._power_is_on(info.radio_name, spec.host)
-            else:
-                self._set_power("standby")
             self._open_tx_sources()
             tasks.append(loop.create_task(self._poll_loop(addr)))
             tasks.append(loop.create_task(self._stats_loop()))
