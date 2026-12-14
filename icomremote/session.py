@@ -173,9 +173,13 @@ class RadioSession:
         self._keying = False             # key-down requested, waiting for the DATA check
         # Desired PTT, ownership, timers and actual keying belong to the session
         # loop. Public PTT calls synchronously submit to that owner.
-        # RF power and tuner
+        # RF power, tuner, and front-end / TX audio controls
         self.rf_power = None             # 0..255 as the radio reports it
         self._rf_hold_until = 0.0        # ignore reports briefly after a change from the app
+        self.attenuator = None           # 0 off, >0 on (e.g. 0x20 = 20 dB)
+        self.preamp = None               # 0 off, 1 P.AMP1, 2 P.AMP2
+        self.comp = None                 # speech compressor on/off
+        self.comp_level = None           # 0..255 as the radio reports it
         self.tuner = None                # 0 off, 1 on, 2 tuning
         self._tuning = False             # a TUNE started from the app is running
         self._tune_timer = None
@@ -217,7 +221,8 @@ class RadioSession:
         self._key_voice_ok = False       # current key-down request allows voice
         self._tx_source_factory = None   # tests inject a fake source
         # DATA MOD / DATA OFF MOD management: setting -> state
-        self.mods = {k: {"value": None, "original": None, "item": None, "manage": True}
+        self.mods = {k: {"value": None, "original": None, "item": None, "manage": True,
+                         "disconnect_target": "radio"}
                      for k in MOD_SETTINGS}
         self._store = RestoreStore(state_dir)
 
@@ -375,7 +380,8 @@ class RadioSession:
                                  "audio": info.capabilities.audio_name if info.capabilities else ""})
             for f in (civ.read_freq(addr), civ.read_mode(addr), civ.read_data_mode(addr),
                       civ.read_if_width(addr), civ.read_ptt(addr), civ.read_rf_power(addr),
-                      civ.read_tuner(addr)):
+                      civ.read_tuner(addr), civ.read_attenuator(addr), civ.read_preamp(addr),
+                      civ.read_comp(addr), civ.read_comp_level(addr)):
                 self._tx_civ(f)
             self.power = None
             self._mods_ready = False
@@ -516,6 +522,10 @@ class RadioSession:
                     if self.rig.mode != "FM":
                         self._tx_civ(civ.read_if_width(addr))
                     self._tx_civ(civ.read_rf_power(addr))
+                    self._tx_civ(civ.read_attenuator(addr))
+                    self._tx_civ(civ.read_preamp(addr))
+                    self._tx_civ(civ.read_comp(addr))
+                    self._tx_civ(civ.read_comp_level(addr))
                     if not self._tuning:
                         self._tx_civ(civ.read_tuner(addr))
                 rtt = self._control.rtt if self._control else 0.0
@@ -668,6 +678,22 @@ class RadioSession:
                 if time.monotonic() >= self._rf_hold_until and value != self.rf_power:
                     self.rf_power = value
                     self._emit("rf_power", value)
+            elif kind == "attenuator":
+                if value != self.attenuator:
+                    self.attenuator = value
+                    self._emit("attenuator", value)
+            elif kind == "preamp":
+                if value != self.preamp:
+                    self.preamp = value
+                    self._emit("preamp", value)
+            elif kind == "comp":
+                if value != self.comp:
+                    self.comp = value
+                    self._emit("comp", value)
+            elif kind == "comp_level":
+                if value != self.comp_level:
+                    self.comp_level = value
+                    self._emit("comp_level", value)
             elif kind == "tuner":
                 self._on_tuner(value)
             elif kind == "foreign":
@@ -866,6 +892,110 @@ class RadioSession:
         if freq_hz is not None:
             self.set_frequency(freq_hz)
         return self.rig
+
+    def apply_preset(self, freq_hz, mode=None, data=None, offset_hz=None, tone=None):
+        """Apply a preset atomically: frequency, optional mode/DATA, and optional FM offset/tone."""
+        self.control_tune(freq_hz=freq_hz, mode=mode, data=data)
+        if mode == "FM" and (offset_hz is not None or tone is not None):
+            a = self.civ_address
+            frames = []
+            if offset_hz is not None:
+                if offset_hz == 0:
+                    frames.append(civ.set_duplex(a, civ.DUPLEX_SIMPLEX))
+                elif offset_hz < 0:
+                    frames.append(civ.set_offset_freq(a, abs(offset_hz)))
+                    frames.append(civ.set_duplex(a, civ.DUPLEX_MINUS))
+                else:
+                    frames.append(civ.set_offset_freq(a, offset_hz))
+                    frames.append(civ.set_duplex(a, civ.DUPLEX_PLUS))
+            if tone is not None:
+                kind, val = tone
+                if kind == "off":
+                    frames.extend([
+                        civ.set_repeater_tone_on(a, False),
+                        civ.set_tsql_on(a, False),
+                        civ.set_dcs_on(a, False),
+                    ])
+                elif kind == "tone":
+                    frames.extend([
+                        civ.set_repeater_tone_freq(a, val),
+                        civ.set_tsql_on(a, False),
+                        civ.set_dcs_on(a, False),
+                        civ.set_repeater_tone_on(a, True),
+                    ])
+                elif kind == "tsql":
+                    frames.extend([
+                        civ.set_tsql_freq(a, val),
+                        civ.set_repeater_tone_on(a, False),
+                        civ.set_dcs_on(a, False),
+                        civ.set_tsql_on(a, True),
+                    ])
+                elif kind == "dcs":
+                    code, pol = val
+                    frames.extend([
+                        civ.set_dcs_code(a, code, pol),
+                        civ.set_repeater_tone_on(a, False),
+                        civ.set_tsql_on(a, False),
+                        civ.set_dcs_on(a, True),
+                    ])
+            if frames:
+                def _send():
+                    for f in frames:
+                        self._tx_civ(f)
+                self._loop.call_soon_threadsafe(_send)
+        return self.rig
+
+    @session_command
+    def select_vfo(self, which):
+        sub_map = {"A": civ.VFO_A, "B": civ.VFO_B, "A=B": civ.VFO_EQUAL, "swap": civ.VFO_SWAP}
+        if which not in sub_map:
+            raise ValueError("unsupported VFO action %r" % which)
+        a = self.civ_address
+        frames = [civ.select_vfo(a, sub_map[which]), civ.read_freq(a), civ.read_mode(a),
+                  civ.read_data_mode(a)]
+        if self.rig.mode != "FM":
+            frames.append(civ.read_if_width(a))
+        def _send():
+            for f in frames:
+                self._tx_civ(f)
+        self._loop.call_soon_threadsafe(_send)
+
+    @session_command
+    def set_attenuator(self, on):
+        val = (0x20 if on else 0x00) if isinstance(on, bool) else int(on)
+        a = self.civ_address
+        def _send():
+            self._tx_civ(civ.set_attenuator(a, val))
+            self._tx_civ(civ.read_attenuator(a))
+        self._loop.call_soon_threadsafe(_send)
+
+    @session_command
+    def set_preamp(self, val):
+        val = int(val)
+        if val not in (0, 1, 2):
+            raise ValueError("preamp must be 0, 1, or 2")
+        a = self.civ_address
+        def _send():
+            self._tx_civ(civ.set_preamp(a, val))
+            self._tx_civ(civ.read_preamp(a))
+        self._loop.call_soon_threadsafe(_send)
+
+    @session_command
+    def set_comp(self, on):
+        a = self.civ_address
+        def _send():
+            self._tx_civ(civ.set_comp(a, bool(on)))
+            self._tx_civ(civ.read_comp(a))
+        self._loop.call_soon_threadsafe(_send)
+
+    @session_command
+    def set_comp_level(self, percent):
+        level = int(round(max(0, min(100, float(percent))) * 255 / 100))
+        a = self.civ_address
+        def _send():
+            self._tx_civ(civ.set_comp_level(a, level))
+            self._tx_civ(civ.read_comp_level(a))
+        self._loop.call_soon_threadsafe(_send)
 
     @session_command
     def set_frequency(self, hz):
@@ -1687,25 +1817,57 @@ class RadioSession:
             self._status("A previous session left %s changed; it will be restored to %s"
                          % (label, self._mod_name(pending)))
         original = pending if pending is not None else cur
+        target_code = civ.mod_code(radio_name, m["disconnect_target"])
+        if m["disconnect_target"] != "radio" and target_code is not None:
+            restore_to = target_code
+        else:
+            restore_to = original
         if m["manage"] and cur != self._lan:
-            self._store.put(key, setting, original)          # on disk before touching the radio
-            m["original"] = original
+            if restore_to != self._lan:
+                self._store.put(key, setting, restore_to)          # on disk before touching the radio
+                m["original"] = restore_to
+            else:
+                self._store.clear(key, setting)
+                m["original"] = None
             if await self._write_menu(item, self._lan):
                 m["value"] = self._lan
-                self._status("%s switched from %s to LAN (restored when you disconnect)"
-                             % (label, self._mod_name(original)))
+                if restore_to != self._lan:
+                    self._status("%s switched from %s to LAN (set to %s on disconnect)"
+                                 % (label, self._mod_name(original), self._mod_name(restore_to)))
+                else:
+                    self._status("%s switched from %s to LAN" % (label, self._mod_name(original)))
             else:
                 self._status("Could not switch %s to LAN" % label, "error")
-        elif pending is not None and original != self._lan:
-            m["original"] = original                         # pending from an earlier session
+        elif restore_to != self._lan and (m["disconnect_target"] != "radio" or pending is not None):
+            m["original"] = restore_to
+            self._store.put(key, setting, restore_to)
         elif pending is not None:
             self._store.clear(key, setting)                  # original was LAN: nothing to do
+
+    def set_mod_disconnect_target(self, setting, choice):
+        if setting not in MOD_SETTINGS:
+            raise ValueError("unknown MOD setting %r" % setting)
+        if choice not in civ.MOD_DISCONNECT_CHOICES:
+            raise ValueError("unsupported disconnect choice %r" % choice)
+        m = self.mods[setting]
+        m["disconnect_target"] = choice
+        if self._connected and m["item"] is not None and m.get("key"):
+            target_code = civ.mod_code(self._model, choice)
+            if choice != "radio" and target_code is not None:
+                if target_code == self._lan:
+                    m["original"] = None
+                    self._store.clear(m["key"], setting)
+                else:
+                    m["original"] = target_code
+                    self._store.put(m["key"], setting, target_code)
+        self._emit_mods()
 
     def _emit_mods(self):
         out = {}
         for setting, (label, _) in MOD_SETTINGS.items():
             m = self.mods[setting]
             out[setting] = {"manage": m["manage"], "changing": self.mod_change_active, "item_known": m["item"] is not None, "label": label, "value": m["value"], "original": m["original"],
+                            "disconnect_target": m["disconnect_target"],
                             "original_name": self._mod_name(m["original"]) if m["original"] is not None else None,
                             "name": self._mod_name(m["value"]) if m["value"] is not None else None}
         self._emit("data_mod", out)

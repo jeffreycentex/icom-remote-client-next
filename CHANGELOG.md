@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.0 — 2026-12-13
+
+- Added colour themes. **System** (default) follows the operating system's
+  light or dark appearance, including live changes. Light, Dark, GitHub
+  Light/Dark, Catppuccin Latte/Mocha, Nord, Dracula, One Dark and Monokai
+  override it. The selector sits in the bottom-left corner and is saved.
+  Dark mode now colours every control, including checked and disabled
+  buttons, checkboxes and status text.
+- Added VFO A, B, A=B and A↔B, attenuator, preamp (P.AMP1/P.AMP2), speech
+  compressor on/off and level, and larger −/+ tuning buttons.
+- Added Output and SWR bars under the Signal meter.
+- Presets can set the mode and, for FM, the repeater offset and CTCSS tone,
+  tone squelch or DCS code. Added an **Edit presets…** table editor.
+- Added **After disconnect** choices for DATA MOD and DATA OFF MOD: put back
+  the original source (default) or set LAN, USB, MIC or MIC/USB.
+- Voice modes still transmit only with armed Space; the PTT button and
+  Hamlib `T 1` remain data-only.
+- Refreshed README and screenshots.
+
 ## v1.2 — 2026-11-15
 
 - Added Data and FLAMP tabs using the verified KiwiSDR Remote Client decoder

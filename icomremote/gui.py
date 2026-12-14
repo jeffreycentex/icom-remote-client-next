@@ -10,12 +10,13 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QIODevice, QObject, QSaveFile, QSettings, QStandardPaths, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem,
-    QSlider, QSpinBox, QStatusBar, QTabWidget, QVBoxLayout, QWidget)
+    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSlider, QSpinBox, QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget)
 
-from . import __version__, civ, quicktune
+from . import __version__, civ, quicktune, themes
 from .digital import DATA_MODES
 from .api import DEFAULT_PORT as API_DEFAULT_PORT, ApiServer
 from .rigctld import RigctldServer
@@ -23,7 +24,7 @@ from .service import ApiError, IcomService, default_record_dir
 from .session import ConnectionSpec, NotConnected, PttRefused
 from .sinks import (HAVE_PYAV, HAVE_SOUNDDEVICE, PULSE_PREFIX, create_null_sink,
                     guess_virtual_cable, list_output_devices, sounddevice_error)
-from .state import BASE_MODES, FILTERS, PROFILES
+from .state import BASE_MODES, FILTERS, PROFILES, UI_MODES
 from .txaudio import guess_tx_cable, list_input_devices
 
 log = logging.getLogger(__name__)
@@ -32,28 +33,59 @@ STEPS_HZ = [10, 100, 500, 1000, 5000, 9000, 10000, 100000]
 S_MAX_RAW = 241          # S9+60 dB
 SWR_YELLOW = 1.5
 SWR_RED = 2.5
+THEME_CHOICES = themes.CHOICES
 
 
-def apply_light_theme(app):
-    """Keep controls readable even when the desktop uses a dark appearance."""
+def _system_is_dark(app):
+    hints = app.styleHints() if app is not None else None
+    if hints is not None and hasattr(hints, "colorScheme"):
+        scheme = hints.colorScheme()
+        if scheme == Qt.ColorScheme.Dark:
+            return True
+        if scheme == Qt.ColorScheme.Light:
+            return False
+    if app is not None:
+        # Our own palette replaces the system's, so remember what it was first.
+        if not hasattr(_system_is_dark, "fallback"):
+            _system_is_dark.fallback = app.palette().color(QPalette.Window).lightness() < 128
+        return _system_is_dark.fallback
+    return False
+
+
+def _set_color_scheme(app, scheme):
+    """Tell Qt which scheme the palette is for (Fusion draws checkbox frames and
+    other details per scheme). Unknown hands the choice back to the OS."""
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme") and hints.colorScheme() != scheme:
+        hints.setColorScheme(scheme)
+
+
+def _resolve_theme(app, choice):
+    """-> theme key; "system" (or an unknown name) follows the OS appearance."""
+    if choice in themes.THEMES:
+        return choice
+    _set_color_scheme(app, Qt.ColorScheme.Unknown)
+    return "dark" if _system_is_dark(app) else "light"
+
+
+def apply_theme(app, dark=None, name=None):
+    """Apply a Fusion palette theme. With neither argument, follow the system.
+
+    A named theme (or dark=True/False) fixes Qt's colour scheme to match it;
+    following the system leaves the scheme to the OS so later changes arrive.
+    Returns the Theme applied, so the window can build its stylesheet from it."""
+    if name is None and dark is not None:
+        name = "dark" if dark else "light"
+    following = name not in themes.THEMES
+    theme = themes.THEMES[_resolve_theme(app, name or "system")]
+    if not following:
+        _set_color_scheme(app, Qt.ColorScheme.Dark if theme.dark else Qt.ColorScheme.Light)
     app.setStyle("Fusion")
-    if hasattr(app.styleHints(), "setColorScheme"):
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    palette = QPalette()
-    for role, color in (
-        (QPalette.Window, "#f6f7f9"), (QPalette.WindowText, "#172334"),
-        (QPalette.Base, "#ffffff"), (QPalette.AlternateBase, "#eef2f7"),
-        (QPalette.Text, "#172334"), (QPalette.Button, "#ffffff"),
-        (QPalette.ButtonText, "#172334"), (QPalette.ToolTipBase, "#ffffff"),
-        (QPalette.ToolTipText, "#172334"), (QPalette.Highlight, "#2563eb"),
-        (QPalette.HighlightedText, "#ffffff"), (QPalette.Mid, "#cbd3df"),
-        (QPalette.Light, "#ffffff"), (QPalette.Dark, "#9ca9b9"),
-        (QPalette.PlaceholderText, "#64748b"),
-    ):
-        palette.setColor(role, QColor(color))
-    for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
-        palette.setColor(QPalette.Disabled, role, QColor("#64748b"))
-    app.setPalette(palette)
+    app.setPalette(themes.palette(theme))
+    return theme
+
+
+apply_light_theme = apply_theme
 
 
 class _Bridge(QObject):
@@ -64,31 +96,16 @@ class _Bridge(QObject):
 class MainWindow(QMainWindow):
     def __init__(self, settings=None, quicktune_path=None, log_path=None):
         super().__init__()
-        apply_light_theme(QApplication.instance())
+        app = QApplication.instance()
         self.setWindowIcon(QIcon(str(Path(__file__).with_name("assets") / "radio.svg")))
         self.setWindowTitle("Icom Remote Next %s" % __version__)
-        self.setStyleSheet("""
-            QGroupBox { font-weight: 600; border: 1px solid palette(mid);
-                        border-radius: 6px; margin-top: 8px; padding: 9px 7px 5px; }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-            QPushButton { min-height: 22px; padding: 2px 9px; }
-            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { min-height: 22px; }
-            QPushButton:checked { background: #dbeafe; color: #1e40af;
-                                  border: 1px solid #2563eb; border-radius: 4px; }
-            QPushButton#connectAction { background: #2563eb; color: white;
-                                        border: 1px solid #2563eb; border-radius: 4px;
-                                        font-weight: 600; }
-            QPushButton#connectAction:hover { background: #1d4ed8; }
-            QPushButton#connectAction:pressed { background: #1e40af; }
-            QPushButton#recordAction:checked, QPushButton#pttAction:checked {
-                background: #b42332; color: white; border: 1px solid #b42332;
-                border-radius: 4px; font-weight: 600; }
-            QPushButton#voiceArmAction:checked { background: #fef3c7; color: #92400e;
-                border: 1px solid #b45309; border-radius: 4px; font-weight: 600; }
-            QPushButton:disabled { color: #64748b; background: #eef2f7;
-                                   border: 1px solid #cbd3df; border-radius: 4px; }
-        """)
         self.settings = settings if settings is not None else QSettings("IcomRemoteNext", "Icom Remote Next")
+        self._theme_choice = str(self.settings.value("theme", "system"))
+        if self._theme_choice not in THEME_CHOICES:
+            self._theme_choice = "system"
+        self._apply_system_theme(app)
+        if app is not None and hasattr(app.styleHints(), "colorSchemeChanged"):
+            app.styleHints().colorSchemeChanged.connect(lambda *_: self._apply_system_theme(app))
         self._last_connection_error = None
         self._connection_cancelled = False
         self._connection_visual_state = None
@@ -162,6 +179,18 @@ class MainWindow(QMainWindow):
         self.resize(740, 760)
         self.setMinimumSize(560, 460)
         bottom = QHBoxLayout()
+        self.theme_combo = QComboBox()
+        self.theme_combo.setAccessibleName("Theme")
+        self.theme_combo.setToolTip("Colour theme. System follows the light/dark appearance of the OS.")
+        self.theme_combo.addItem("System", "system")
+        for key, theme in themes.THEMES.items():
+            self.theme_combo.addItem(theme.label, key)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self._theme_choice)))
+        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
+        theme_label = QLabel("Theme")
+        theme_label.setBuddy(self.theme_combo)
+        bottom.addWidget(theme_label)
+        bottom.addWidget(self.theme_combo)
         bottom.addStretch(1)
         exit_btn = QPushButton("Exit")
         exit_btn.setToolTip("Disconnect and close the application")
@@ -191,6 +220,24 @@ class MainWindow(QMainWindow):
         if self.api_enable.isChecked():
             self._toggle_api(True)
         QApplication.instance().installEventFilter(self)
+
+    def _apply_system_theme(self, app):
+        """Apply the chosen theme; "system" follows the OS, also when it changes later."""
+        if app is None:
+            return
+        if getattr(self, "_applying_theme", False):
+            return                       # our own colour-scheme change echoing back
+        self._applying_theme = True
+        try:
+            theme = apply_theme(app, name=getattr(self, "_theme_choice", "system"))
+            self.setStyleSheet(themes.stylesheet(theme))
+        finally:
+            self._applying_theme = False
+
+    def _theme_changed(self, *_):
+        self._theme_choice = self.theme_combo.currentData() or "system"
+        self.settings.setValue("theme", self._theme_choice)
+        self._apply_system_theme(QApplication.instance())
 
     # ================================================================== layout
     def _build_data_tab(self):
@@ -700,10 +747,16 @@ class MainWindow(QMainWindow):
         self.conn_label = QLabel("Disconnected", wordWrap=True)
         self.conn_label.setTextFormat(Qt.PlainText)
         self.info_label = QLabel("")
-        self.info_label.setStyleSheet("color: #526176")
+        self.info_label.setObjectName("subtleText")       # colour follows the theme
         self.smeter = QProgressBar(minimum=0, maximum=S_MAX_RAW, textVisible=True)
         self.smeter.setFormat("—")
         self.smeter.setValue(0)
+        self.po_meter = QProgressBar(minimum=0, maximum=100, textVisible=True)
+        self.po_meter.setFormat("Output —")
+        self.po_meter.setValue(0)
+        self.swr_meter = QProgressBar(minimum=10, maximum=60, textVisible=True)
+        self.swr_meter.setFormat("SWR —")
+        self.swr_meter.setValue(10)
 
         g.addWidget(QLabel("Address"), 0, 0)
         g.addWidget(self.host, 0, 1, 1, 2)
@@ -717,8 +770,13 @@ class MainWindow(QMainWindow):
         g.addWidget(self.remember_pw, 2, 2, 1, 2)
         g.addWidget(self.conn_label, 3, 0, 1, 4)
         g.addWidget(self.info_label, 4, 0, 1, 4)
-        g.addWidget(QLabel("S-meter"), 5, 0)
+        g.addWidget(QLabel("Signal"), 5, 0)
         g.addWidget(self.smeter, 5, 1, 1, 3)
+        meters = QHBoxLayout()
+        meters.addWidget(self.po_meter, 1)
+        meters.addWidget(self.swr_meter, 1)
+        g.addWidget(QLabel("TX Meters"), 6, 0)
+        g.addLayout(meters, 6, 1, 1, 3)
         g.setColumnStretch(1, 1)
         return box
 
@@ -733,19 +791,37 @@ class MainWindow(QMainWindow):
         self.freq.setSuffix(" kHz")
         self.freq.setKeyboardTracking(False)          # commit on Enter / arrows / wheel only
         self.freq.setAccelerated(True)
+        self.freq.setButtonSymbols(QAbstractSpinBox.NoButtons)
         f = QFont(self.freq.font())
         f.setPointSize(f.pointSize() + 8)
         f.setBold(True)
         self.freq.setFont(f)
-        self.freq.setMinimumWidth(260)
+        self.freq.setMinimumWidth(220)
         self.freq.valueChanged.connect(self._freq_edited)
         self.freq.findChild(QLineEdit).textEdited.connect(self._freq_typing)
         self.freq.editingFinished.connect(self._freq_done)
+        btn_font = QFont(self.freq.font())
+        btn_font.setPointSize(btn_font.pointSize())
+        btn_font.setBold(True)
+        self.tune_down_btn = QPushButton("−")
+        self.tune_down_btn.setFont(btn_font)
+        self.tune_down_btn.setMinimumSize(46, 36)
+        self.tune_down_btn.setAutoRepeat(True)
+        self.tune_down_btn.setToolTip("Tune down by one step")
+        self.tune_down_btn.clicked.connect(lambda: self.freq.stepBy(-1))
+        self.tune_up_btn = QPushButton("+")
+        self.tune_up_btn.setFont(btn_font)
+        self.tune_up_btn.setMinimumSize(46, 36)
+        self.tune_up_btn.setAutoRepeat(True)
+        self.tune_up_btn.setToolTip("Tune up by one step")
+        self.tune_up_btn.clicked.connect(lambda: self.freq.stepBy(1))
         self.step = QComboBox()
         for s in STEPS_HZ:
             self.step.addItem(("%d Hz" % s) if s < 1000 else ("%g kHz" % (s / 1000)), s)
         self.step.currentIndexChanged.connect(self._step_changed)
+        row.addWidget(self.tune_down_btn)
         row.addWidget(self.freq, 1)
+        row.addWidget(self.tune_up_btn)
         row.addWidget(QLabel("Step"))
         row.addWidget(self.step)
         v.addLayout(row)
@@ -781,6 +857,39 @@ class MainWindow(QMainWindow):
         row.addWidget(self.width_label)
         row.addStretch(1)
         v.addLayout(row)
+
+        rfrow = QHBoxLayout()
+        rfrow.addWidget(QLabel("VFO"))
+        self.vfo_a_btn = QPushButton("A")
+        self.vfo_a_btn.setToolTip("Select VFO A")
+        self.vfo_a_btn.clicked.connect(lambda: self._control(self.service.select_vfo, "A"))
+        self.vfo_b_btn = QPushButton("B")
+        self.vfo_b_btn.setToolTip("Select VFO B")
+        self.vfo_b_btn.clicked.connect(lambda: self._control(self.service.select_vfo, "B"))
+        self.vfo_eq_btn = QPushButton("A=B")
+        self.vfo_eq_btn.setToolTip("Equalize VFO A and VFO B")
+        self.vfo_eq_btn.clicked.connect(lambda: self._control(self.service.select_vfo, "A=B"))
+        self.vfo_swap_btn = QPushButton("A↔B")
+        self.vfo_swap_btn.setToolTip("Swap VFO A and VFO B")
+        self.vfo_swap_btn.clicked.connect(lambda: self._control(self.service.select_vfo, "swap"))
+        for b in (self.vfo_a_btn, self.vfo_b_btn, self.vfo_eq_btn, self.vfo_swap_btn):
+            rfrow.addWidget(b)
+        rfrow.addSpacing(12)
+        self.att_btn = QPushButton("ATT", checkable=True)
+        self.att_btn.setToolTip("Toggle receiver attenuator")
+        self.att_btn.clicked.connect(lambda on: self._control(self.service.set_attenuator, on))
+        rfrow.addWidget(self.att_btn)
+        rfrow.addSpacing(8)
+        rfrow.addWidget(QLabel("PreAmp"))
+        self.preamp_combo = QComboBox()
+        self.preamp_combo.addItem("Off", 0)
+        self.preamp_combo.addItem("P.AMP1", 1)
+        self.preamp_combo.addItem("P.AMP2", 2)
+        self.preamp_combo.setToolTip("Receiver preamplifier")
+        self.preamp_combo.currentIndexChanged.connect(self._preamp_changed)
+        rfrow.addWidget(self.preamp_combo)
+        rfrow.addStretch(1)
+        v.addLayout(rfrow)
         return box
 
     def _build_audio_box(self):
@@ -809,7 +918,7 @@ class MainWindow(QMainWindow):
         self.monitor_volume.sliderReleased.connect(self._monitor_volume_changed)
         self.monitor_volume.valueChanged.connect(lambda v: self.monitor_volume_label.setText("%d%%" % v))
         self.audio_stats = QLabel("")
-        self.audio_stats.setStyleSheet("color: #526176")
+        self.audio_stats.setObjectName("subtleText")       # colour follows the theme
         g.addWidget(self.audio_enable, 0, 0)
         g.addWidget(self.device_combo, 0, 1)
         g.addWidget(refresh, 0, 2)
@@ -954,11 +1063,26 @@ class MainWindow(QMainWindow):
         row.addWidget(self.voice_arm)
         row.addStretch(1)
         g.addLayout(row, 4, 0, 1, 5)
+        self.comp_btn = QPushButton("COMP", checkable=True)
+        self.comp_btn.setToolTip("Speech compressor on/off")
+        self.comp_btn.clicked.connect(lambda on: self._control(self.service.set_comp, on))
+        self.comp_level = QSlider(Qt.Horizontal, minimum=0, maximum=100, value=50)
+        self.comp_level.setTracking(False)
+        self.comp_level.setMaximumWidth(90)
+        self.comp_level.setToolTip("Speech compressor level")
+        self.comp_level.valueChanged.connect(self._comp_level_changed)
+        self.comp_level.sliderMoved.connect(lambda v: self.comp_label.setText("%d %%" % v))
+        self.comp_label = QLabel("—")
+        self.comp_label.setMinimumWidth(36)
         prow = QHBoxLayout()
         prow.addWidget(QLabel("Power"))
         prow.addWidget(self.rf_power, 1)
         prow.addWidget(self.rf_power_label)
-        prow.addSpacing(12)
+        prow.addSpacing(8)
+        prow.addWidget(self.comp_btn)
+        prow.addWidget(self.comp_level)
+        prow.addWidget(self.comp_label)
+        prow.addSpacing(8)
         prow.addWidget(self.low_tune_btn)
         prow.addWidget(self.powered_tune_btn)
         prow.addWidget(self.tune_btn)
@@ -993,8 +1117,26 @@ class MainWindow(QMainWindow):
         mods.addWidget(self.manage_data_off_mod)
         mods.addStretch(1)
         ag.addLayout(mods, 7, 0, 1, 5)
-        ag.addWidget(self.data_mod_label, 8, 0, 1, 4)
-        ag.addWidget(self.restore_btn, 8, 4)
+        after = QHBoxLayout()
+        after.addWidget(QLabel("After disconnect:"))
+        after.addWidget(QLabel("DATA MOD"))
+        self.data_mod_after = QComboBox()
+        self.data_off_mod_after = QComboBox()
+        for combo, setting in ((self.data_mod_after, "data_mod"),
+                               (self.data_off_mod_after, "data_off_mod")):
+            combo.addItem("What is on radio", "radio")
+            for choice in ("LAN", "USB", "MIC", "MIC/USB"):
+                combo.addItem(choice, choice)
+            combo.setToolTip("Setting to leave on the radio after disconnecting (default: what was on the radio)")
+            combo.currentIndexChanged.connect(lambda _=0, s=setting: self._mod_after_changed(s))
+        after.addWidget(self.data_mod_after)
+        after.addSpacing(8)
+        after.addWidget(QLabel("DATA OFF MOD"))
+        after.addWidget(self.data_off_mod_after)
+        after.addStretch(1)
+        ag.addLayout(after, 8, 0, 1, 5)
+        ag.addWidget(self.data_mod_label, 9, 0, 1, 4)
+        ag.addWidget(self.restore_btn, 9, 4)
         ag.setColumnStretch(1, 1)
         return box
 
@@ -1047,6 +1189,9 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         header.addWidget(QLabel("Preset frequencies"))
         header.addStretch(1)
+        self.edit_freq_btn = QPushButton("Edit presets…")
+        self.edit_freq_btn.clicked.connect(self._edit_presets)
+        header.addWidget(self.edit_freq_btn)
         self.import_freq_btn = QPushButton("Import presets…")
         self.import_freq_btn.clicked.connect(self._import_frequencies)
         header.addWidget(self.import_freq_btn)
@@ -1128,6 +1273,16 @@ class MainWindow(QMainWindow):
         self.service.configure_transmit(manage_data_mod=self.manage_data_mod.isChecked())
         self.manage_data_off_mod.setChecked(s.value("manage_data_off_mod", True, type=bool))
         self.service.configure_transmit(manage_data_off_mod=self.manage_data_off_mod.isChecked())
+        for combo, key, opt in (
+            (self.data_mod_after, "data_mod_after", "data_mod_after"),
+            (self.data_off_mod_after, "data_off_mod_after", "data_off_mod_after"),
+        ):
+            val = s.value(key, "radio")
+            idx = combo.findData(val)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+            self.service.configure_transmit(**{opt: combo.currentData()})
         if s.value("tx_enable", False, type=bool) and self.tx_combo.currentData():
             self.tx_enable.setChecked(True)
         self._show_pending_restores()
@@ -1182,6 +1337,8 @@ class MainWindow(QMainWindow):
         s.setValue("ptt_timeout", self.ptt_timeout.value())
         s.setValue("manage_data_mod", self.manage_data_mod.isChecked())
         s.setValue("manage_data_off_mod", self.manage_data_off_mod.isChecked())
+        s.setValue("data_mod_after", self.data_mod_after.currentData())
+        s.setValue("data_off_mod_after", self.data_off_mod_after.currentData())
         s.setValue("rig_enable", self.rig_enable.isChecked())
         s.setValue("rig_addr", self.rig_addr.currentText())
         s.setValue("rig_port", self.rig_port.value())
@@ -1244,7 +1401,10 @@ class MainWindow(QMainWindow):
         self.conn_label.setVisible(not error)
 
     def _set_controls_enabled(self, on):
-        for w in (self.freq, self.data_btn, self.ptt_btn, self.voice_arm, self.rf_power, self.tune_btn,
+        for w in (self.freq, self.tune_down_btn, self.tune_up_btn, self.data_btn,
+                  self.vfo_a_btn, self.vfo_b_btn, self.vfo_eq_btn, self.vfo_swap_btn,
+                  self.att_btn, self.preamp_combo, self.comp_btn, self.comp_level,
+                  self.ptt_btn, self.voice_arm, self.rf_power, self.tune_btn,
                   self.custom_filter_btn,
                   *self.mode_buttons.values(), *self.filter_buttons.values(), *self.quicktune_buttons):
             w.setEnabled(on)
@@ -1316,13 +1476,20 @@ class MainWindow(QMainWindow):
         if stamp == self._quicktune_stamp:
             return
         self._quicktune_stamp = stamp
-        entries, problems = quicktune.load(self.quicktune_path) if stamp else (None, [])
+        entries, problems = quicktune.load_presets(self.quicktune_path) if stamp else (None, [])
         self._quicktune_entries = entries or []
         for i, b in enumerate(self.quicktune_buttons):
             if i < len(self._quicktune_entries):
-                label, hz = self._quicktune_entries[i]
-                b.setText(label)
-                b.setToolTip("%.3f kHz" % (hz / 1000.0))
+                p = self._quicktune_entries[i]
+                b.setText(p.name)
+                tip = "%.3f kHz" % (p.freq_hz / 1000.0)
+                if p.mode:
+                    tip += " · %s" % p.mode
+                if p.mode in ("FM", "FM-D") and p.offset_hz is not None:
+                    tip += " · %s kHz" % quicktune.format_offset(p.offset_hz)
+                if p.mode in ("FM", "FM-D") and p.tone is not None:
+                    tip += " · %s" % quicktune.format_tone(p.tone)
+                b.setToolTip(tip)
                 b.show()
             else:
                 b.hide()
@@ -1332,11 +1499,88 @@ class MainWindow(QMainWindow):
 
     def _quicktune_clicked(self, i):
         if i < len(self._quicktune_entries):
-            self._control(self.service.set_frequency, self._quicktune_entries[i][1])
+            p = self._quicktune_entries[i]
+            mode_info = UI_MODES.get(p.mode) if p.mode else None
+            civ_mode, data = mode_info if mode_info else (None, None)
+            self._control(self.service.apply_preset, p.freq_hz, mode=civ_mode, data=data,
+                          offset_hz=p.offset_hz, tone=p.tone)
 
-    def _control(self, fn, *args):
+    def _edit_presets(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit presets")
+        layout = QVBoxLayout(dlg)
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["Name", "Freq (kHz)", "Mode", "FM Offset (kHz)", "FM Tone / DCS"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        layout.addWidget(table)
+
+        def _add_row(p=None):
+            r = table.rowCount()
+            if r >= quicktune.MAX_BUTTONS:
+                return
+            table.insertRow(r)
+            table.setItem(r, 0, QTableWidgetItem(p.name if p else ""))
+            table.setItem(r, 1, QTableWidgetItem(("%.3f" % (p.freq_hz / 1000.0)) if p else ""))
+            mode_cb = QComboBox()
+            mode_cb.addItem("", "")
+            for m in UI_MODES:
+                mode_cb.addItem(m, m)
+            if p and p.mode:
+                mode_cb.setCurrentText(p.mode)
+            table.setCellWidget(r, 2, mode_cb)
+            off_txt = quicktune.format_offset(p.offset_hz) if p else ""
+            tone_txt = quicktune.format_tone(p.tone) if p else ""
+            table.setItem(r, 3, QTableWidgetItem(off_txt))
+            table.setItem(r, 4, QTableWidgetItem(tone_txt))
+
+        for p in self._quicktune_entries:
+            _add_row(p)
+
+        btns = QHBoxLayout()
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(lambda: _add_row(None))
+        del_btn = QPushButton("Remove")
+        del_btn.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 else None)
+        btns.addWidget(add_btn)
+        btns.addWidget(del_btn)
+        btns.addStretch(1)
+        layout.addLayout(btns)
+        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        layout.addWidget(box)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        lines = []
+        for r in range(table.rowCount()):
+            name = (table.item(r, 0).text() if table.item(r, 0) else "").strip()
+            khz = (table.item(r, 1).text() if table.item(r, 1) else "").strip()
+            if not name or not khz:
+                continue
+            mode = table.cellWidget(r, 2).currentData() or ""
+            off = (table.item(r, 3).text() if table.item(r, 3) else "").strip()
+            tone = (table.item(r, 4).text() if table.item(r, 4) else "").strip()
+            parts = [name, khz]
+            if mode:
+                parts.append(mode)
+                if mode in ("FM", "FM-D") and (off or tone):
+                    parts.append(off or "0")
+                    if tone:
+                        parts.append(tone)
+            lines.append(", ".join(parts))
+        entries, problems = quicktune.parse_presets("\n".join(lines))
+        if problems:
+            QMessageBox.warning(self, "Edit presets", "\n".join(problems))
+        os.makedirs(os.path.dirname(os.path.abspath(self.quicktune_path)), exist_ok=True)
+        with open(self.quicktune_path, "w", encoding="utf-8") as f:
+            f.write(quicktune.format_presets(entries))
+        self._quicktune_stamp = ()
+        self._check_quicktune()
+
+    def _control(self, fn, *args, **kwargs):
         try:
-            fn(*args)
+            fn(*args, **kwargs)
         except (NotConnected, PttRefused, ValueError, RuntimeError) as e:
             self.statusBar().showMessage(str(e), 5000)
             self._show_rig(self.radio.rig)
@@ -1552,6 +1796,24 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(str(error), 8000)
         self._refresh_mod_controls()
 
+    def _mod_after_changed(self, setting):
+        combo = self.data_mod_after if setting == "data_mod" else self.data_off_mod_after
+        choice = combo.currentData()
+        option = setting + "_after"
+        try:
+            self.service.configure_transmit(**{option: choice})
+        except (NotConnected, PttRefused, ValueError, RuntimeError) as error:
+            self.statusBar().showMessage(str(error), 8000)
+
+    def _preamp_changed(self, *_):
+        val = self.preamp_combo.currentData()
+        if val is not None:
+            self._control(self.service.set_preamp, val)
+
+    def _comp_level_changed(self, v):
+        self.comp_label.setText("%d %%" % v)
+        self._control(self.service.set_comp_level, v)
+
     def _show_data_mod(self, info):
         self._refresh_mod_controls()
         lines = []
@@ -1633,6 +1895,10 @@ class MainWindow(QMainWindow):
         swr = civ.swr(self._swr) if self._swr is not None else None
         self.txmeter_label.setText("Output %s   SWR %s" % ("%.0f %%" % po if po is not None else "—",
                                                            "%.1f" % swr if swr is not None else "—"))
+        self.po_meter.setValue(max(0, min(100, round(po))) if po is not None else 0)
+        self.po_meter.setFormat("Output %.0f %%" % po if po is not None else "Output —")
+        self.swr_meter.setValue(max(10, min(60, round(swr * 10))) if swr is not None else 10)
+        self.swr_meter.setFormat("SWR %.1f" % swr if swr is not None else "SWR —")
         self._style_swr_dot(swr if self._on_air else None)
 
     def _style_arm(self, armed):
@@ -1811,6 +2077,26 @@ class MainWindow(QMainWindow):
                 self.rf_power.setValue(int(round(payload * 100 / 255)))
                 self.rf_power.blockSignals(False)
                 self.rf_power_label.setText("%d %%" % self.rf_power.value())
+        elif kind == "attenuator":
+            self.att_btn.blockSignals(True)
+            self.att_btn.setChecked(bool(payload))
+            self.att_btn.blockSignals(False)
+        elif kind == "preamp":
+            idx = self.preamp_combo.findData(payload)
+            if idx >= 0:
+                self.preamp_combo.blockSignals(True)
+                self.preamp_combo.setCurrentIndex(idx)
+                self.preamp_combo.blockSignals(False)
+        elif kind == "comp":
+            self.comp_btn.blockSignals(True)
+            self.comp_btn.setChecked(bool(payload))
+            self.comp_btn.blockSignals(False)
+        elif kind == "comp_level":
+            if not self.comp_level.isSliderDown():
+                self.comp_level.blockSignals(True)
+                self.comp_level.setValue(int(round(payload * 100 / 255)))
+                self.comp_level.blockSignals(False)
+                self.comp_label.setText("%d %%" % self.comp_level.value())
         elif kind == "tuner":
             self._show_tuner(payload)
         elif kind == "low_tune":
@@ -1857,7 +2143,14 @@ class MainWindow(QMainWindow):
                 self._style_tx(False)
                 self._set_on_air(False)
                 self.txmeter_label.setText("Output —   SWR —")
+                self.po_meter.setValue(0)
+                self.po_meter.setFormat("Output —")
+                self.swr_meter.setValue(10)
+                self.swr_meter.setFormat("SWR —")
                 self.rf_power_label.setText("—")
+                self.comp_label.setText("—")
+                self.att_btn.setChecked(False)
+                self.comp_btn.setChecked(False)
                 self.tuner_label.setText("Tuner: —")
                 self.restore_btn.setEnabled(False)
                 self._show_pending_restores()

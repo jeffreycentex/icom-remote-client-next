@@ -264,8 +264,19 @@ class CivDecoder:
                 return []
             return [("dsp", (dsp, value))] if value <= maximum else []
         if cmd == 0x14 and len(payload) >= 3:
-            return [({0x0A: "rfpower"}.get(payload[0], "level_%02x" % payload[0]),
+            return [({0x09: "comp_level", 0x0A: "rfpower"}.get(payload[0], "level_%02x" % payload[0]),
                      decode_level(payload[1:3]))]
+        if cmd == 0x11 and len(payload) >= 1:
+            return [("attenuator", payload[0])]
+        if cmd == 0x16 and len(payload) >= 2:
+            if payload[0] == 0x02:
+                return [("preamp", payload[1])]
+            if payload[0] == 0x44:
+                return [("comp", payload[1] != 0)]
+        if cmd == 0x0F and len(payload) >= 1:
+            return [("duplex", payload[0])]
+        if cmd == 0x0C and len(payload) >= 3:
+            return [("offset", decode_offset(payload[:3]))]
         if cmd == 0x1C and len(payload) >= 2:
             return [({0x00: "ptt", 0x01: "tuner"}.get(payload[0], "tx_%02x" % payload[0]), payload[1])]
         return [("other", bytes(f))]
@@ -397,6 +408,21 @@ def mod_name(radio_name, value):
     return model_info(radio_name).get("mod_names", {}).get(value, "%02Xh" % value)
 
 
+MOD_DISCONNECT_CHOICES = ("radio", "LAN", "USB", "MIC", "MIC/USB")
+
+
+def mod_code(radio_name, choice):
+    """Map a disconnect target choice ('LAN', 'USB', 'MIC', 'MIC/USB') to the model's CI-V code."""
+    if not choice or choice == "radio":
+        return None
+    names = model_info(radio_name).get("mod_names", {})
+    want = {"MIC/USB": "MIC+USB"}.get(choice, choice)
+    for code, label in names.items():
+        if label == want or (choice == "LAN" and label == "WLAN"):
+            return code
+    return None
+
+
 def lan_value(radio_name):
     return model_info(radio_name).get("lan")
 
@@ -463,3 +489,118 @@ def power_on(addr, preamble=WAKE_PREAMBLE):
 # and the network still stays up after 18 00, and 18 01 over the LAN wakes it.
 REMOTE_POWER_ITEM = {k: v["remote_power"] for k, v in MODELS.items() if v.get("remote_power")}
 REMOTE_POWER_NAMES = {0x00: "Shutdown only", 0x01: "Standby/Shutdown"}
+
+
+# ---------------------------------------------------------------- VFO, ATT, PRE, COMP, FM
+
+VFO_A, VFO_B, VFO_EQUAL, VFO_SWAP = 0x00, 0x01, 0xA0, 0xB0
+
+
+def select_vfo(addr, sub):
+    return frame(addr, 0x07, sub)
+
+
+def read_attenuator(addr):
+    return frame(addr, 0x11)
+
+
+def set_attenuator(addr, val):
+    return frame(addr, 0x11, None, bytes([val]))
+
+
+def read_preamp(addr):
+    return frame(addr, 0x16, 0x02)
+
+
+def set_preamp(addr, val):
+    """0 = off, 1 = P.AMP1, 2 = P.AMP2."""
+    return frame(addr, 0x16, 0x02, bytes([val]))
+
+
+def read_comp(addr):
+    return frame(addr, 0x16, 0x44)
+
+
+def set_comp(addr, on):
+    return frame(addr, 0x16, 0x44, b"\x01" if on else b"\x00")
+
+
+def read_comp_level(addr):
+    return frame(addr, 0x14, 0x09)
+
+
+def set_comp_level(addr, level):
+    """level 0..255 (0..10 on radio)."""
+    return frame(addr, 0x14, 0x09, encode_level(level))
+
+
+DUPLEX_SIMPLEX, DUPLEX_MINUS, DUPLEX_PLUS = 0x10, 0x11, 0x12
+
+
+def read_duplex(addr):
+    return frame(addr, 0x0F)
+
+
+def set_duplex(addr, mode):
+    return frame(addr, 0x0F, None, bytes([mode]))
+
+
+def encode_offset(hz):
+    """Encode offset frequency (Hz >= 0) as 3-byte BCD (100Hz/1kHz, 10kHz/100kHz, 1MHz/10MHz)."""
+    v = abs(int(round(hz))) // 100
+    out = bytearray()
+    for _ in range(3):
+        out.append(bcd_byte(v % 100))
+        v //= 100
+    return bytes(out)
+
+
+def decode_offset(d):
+    hz = 0
+    for i, b in enumerate(d[:3]):
+        hz += bcd_value(b) * (100 ** (i + 1))
+    return hz
+
+
+def read_offset_freq(addr):
+    return frame(addr, 0x0C)
+
+
+def set_offset_freq(addr, hz):
+    return frame(addr, 0x0D, None, encode_offset(hz))
+
+
+def set_repeater_tone_on(addr, on):
+    return frame(addr, 0x16, 0x42, b"\x01" if on else b"\x00")
+
+
+def set_tsql_on(addr, on):
+    return frame(addr, 0x16, 0x43, b"\x01" if on else b"\x00")
+
+
+def set_dcs_on(addr, on):
+    return frame(addr, 0x16, 0x4B, b"\x01" if on else b"\x00")
+
+
+def encode_tone_hz(hz):
+    """Encode CTCSS tone frequency (e.g. 88.5 Hz) as 3 bytes: 00 + 2 BCD bytes."""
+    tenths = int(round(float(hz) * 10))
+    return bytes([0x00, bcd_byte((tenths // 100) % 100), bcd_byte(tenths % 100)])
+
+
+def set_repeater_tone_freq(addr, hz):
+    return frame(addr, 0x1B, 0x00, encode_tone_hz(hz))
+
+
+def set_tsql_freq(addr, hz):
+    return frame(addr, 0x1B, 0x01, encode_tone_hz(hz))
+
+
+def encode_dcs(code, polarity=0x00):
+    """Encode 3-digit DCS code (e.g. 23) + polarity (00=NN, 01=NR, 10=RN, 11=RR)."""
+    code = int(code)
+    return bytes([polarity, bcd_byte((code // 100) % 100), bcd_byte(code % 100)])
+
+
+def set_dcs_code(addr, code, polarity=0x00):
+    return frame(addr, 0x1B, 0x02, encode_dcs(code, polarity))

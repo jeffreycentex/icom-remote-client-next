@@ -18,14 +18,17 @@ radio is part of that everyday workflow.
 
 ![Icom Remote Next Radio tab](docs/screenshot-macos.png)
 
-*Current macOS interface. All screenshots in this guide use a simulated
+*Version 2.0 on macOS with the Light theme. All screenshots in this guide use a simulated
 IC-7300MK2 with demonstration settings and sample text or transfer states.
 No private traffic or real login credentials are shown.*
 
 ## What it does
 
 - Connects to the radio's RS-BA1 server and controls frequency, mode, DATA,
-  FIL1–FIL3, RF power, and the antenna tuner.
+  FIL1–FIL3, VFO A/B, attenuator, preamp, speech compressor, RF power, and the
+  antenna tuner.
+- Offers up to 15 preset buttons that can also set the mode and, for FM
+  repeaters, the offset and CTCSS tone or DCS code.
 - Plays receive audio to two independently selected output devices, including
   speakers and virtual audio cables, with separate gains and buffering.
 - Takes transmit audio from a microphone or a virtual cable, with armed
@@ -36,6 +39,7 @@ No private traffic or real login credentials are shown.*
 - Decodes MFSK16, MFSK32, MFSK64, and Contestia 4-250, with RSID Auto detection.
 - Receives FLAMP files, retains valid blocks across repeats, and saves completed
   transfers automatically or on request.
+- Follows the system light or dark appearance, or uses a chosen colour theme.
 
 The built-in digital features are receive-only. Programs such as fldigi,
 WSJT-X, or MS-DMT can provide transmit audio and use the client's rig control.
@@ -114,7 +118,7 @@ MinGW GCC.
 ```sh
 git clone https://github.com/jeffreycentex/icom-remote-client-next.git
 cd icom-remote-client-next
-git checkout v1.2
+git checkout v2.0
 python -m venv .venv
 ```
 
@@ -190,24 +194,51 @@ established by the presence of an Auto profile.
 
 ### Radio controls and presets
 
-Frequency is entered in **kHz**. Press Enter to apply it, or use the arrows and
-chosen tuning step. Select **LSB**, **USB**, **AM**, or **FM**, with **DATA**
-for their data variants. **FIL1**, **FIL2**, and **FIL3** select the radio's
-filters. **Custom** adds the computer bandpass described under DSP.
+Frequency is entered in **kHz**. Press Enter to apply it, or use **−** / **+**
+or the arrows with the chosen tuning step. Select **LSB**, **USB**, **AM**, or
+**FM**, with **DATA** for their data variants. **FIL1**, **FIL2**, and **FIL3**
+select the radio's filters. **Custom** adds the computer bandpass described
+under DSP.
 
-**Import presets…** loads up to 15 frequency buttons from a text file. Each
-line is `name, frequency in kHz`, with names up to 10 characters. Blank lines
-and lines beginning with `#` are ignored.
+The **VFO** row selects **A** or **B**, copies **A=B**, or swaps **A↔B**.
+**ATT** switches the attenuator and **PreAmp** selects Off, P.AMP1, or P.AMP2.
+On the Transmit row, **COMP** switches the speech compressor and its slider sets
+the compressor level. **TX Meters** shows output power and SWR while
+transmitting.
+
+**Import presets…** loads up to 15 buttons from a text file, and
+**Edit presets…** edits them in a table and saves the file. Each line is
+`name, kHz[, mode[, offset[, tone]]]`, with names up to 10 characters. Blank
+lines and lines beginning with `#` are ignored.
 
 ```text
-40m Voice, 7110
-40m FT8, 7074
+40m Voice, 7110, LSB
+40m FT8, 7074, USB-D
 20m FT8, 14074
+2m Rptr, 146940, FM, -600, 88.5
+70cm Rptr, 446000, FM, +5000, D023
+2m Simplx, 146520, FM, 0, off
 ```
+
+- **mode** is LSB, USB, AM, FM or a DATA variant (USB-D …). Without a mode,
+  the preset changes frequency only and keeps the mode and filter.
+- **offset** (FM only) is the repeater offset in kHz: `-600`, `+5000`, or `0`
+  for simplex. `MHz` and `Hz` suffixes are accepted.
+- **tone** (FM only) is a CTCSS encode tone such as `88.5`, `TSQL 88.5` for
+  tone squelch, `D023` for a DCS code (`D023I` inverted), or `off`.
 
 The selected file is remembered and watched for changes. The default file is
 `quicktune.txt` in the [state directory](#settings-and-state).
-Presets change frequency while retaining mode and filter.
+
+### Themes
+
+The **Theme** selector in the bottom-left corner defaults to **System**, which
+follows the operating system's light or dark appearance and switches with it.
+Choose **Light**, **Dark**, or a named scheme (GitHub Light/Dark, Catppuccin
+Latte/Mocha, Nord, Dracula, One Dark, Monokai) to override it. The choice is
+saved.
+
+![Radio tab with the Dark theme](docs/screenshot-dark.png)
 
 ## Audio routing
 
@@ -376,9 +407,9 @@ voice and DATA, and the transmit timeout also release the client's PTT.
 Arming starts off and is cleared on disconnect. A CAT client's PTT is released
 if that client disconnects. Repeated key-down requests do not extend the timeout.
 
-The **RX/TX** indicator follows radio readback. The S-meter stays a receive
-meter; **Output / SWR** shows transmit measurements, retaining the last reading
-after transmission. The SWR dot is green below 1.5, yellow below 2.5, red at
+The **RX/TX** indicator follows radio readback. The **Signal** bar stays a
+receive meter; the **TX Meters** bars and the **Output / SWR** readout show
+transmit measurements, retaining the last reading after transmission. The SWR dot is green below 1.5, yellow below 2.5, red at
 2.5 or above, and grey when off air.
 
 ### Switching between LAN and local USB audio
@@ -401,6 +432,11 @@ use **DATA OFF MOD = LAN** and **DATA MOD = USB**. Leave the voice checkbox
 checked and uncheck the DATA checkbox. Select DATA mode before transmitting
 from the local USB program. The client's own data PTT is refused while the
 radio is taking data audio from USB.
+
+**After disconnect** chooses what each source is set to when you disconnect.
+**What is on radio** (the default) puts back the original source. **LAN**,
+**USB**, **MIC**, or **MIC/USB** sets that source instead, for example to leave
+the radio ready for a computer on its USB port.
 
 Original values are written to `restore.json` before the client changes them.
 Disconnecting or quitting restores settings still managed by the client.
@@ -726,6 +762,7 @@ uv pip compile --universal --python-version 3.12 --generate-hashes requirements-
 | Path | Responsibility |
 |---|---|
 | `icomremote/gui.py` | Tabs, Qt events, user controls |
+| `icomremote/themes.py` | Colour themes (palette and stylesheet) |
 | `icomremote/service.py` | Shared command ownership and worker lifecycle |
 | `icomremote/session.py` | RS-BA1 session, CI-V, PTT, audio fanout and restoration |
 | `icomremote/rsba1/` | Control, serial and audio transport |

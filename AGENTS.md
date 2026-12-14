@@ -38,6 +38,7 @@ scope, CW/RTTY modes.
 | 0.9 | IC-9700 / IC-7610 profiles, per-model menu table (`civ.MODELS`), Linux audio docs, README uses `run_icomremote.py` | tagged `v0.9`; **IC-705 confirmed working by the owner** (2026-10-31); IC-9700 / IC-7610 fake radio only |
 | API | Remote control API v1 (kiwisdr-remote compatible subset) for FLDigi Net Scheduler: status, tune, record/start, record/stop; `ctl` client | verified by the owner (scheduler, token) |
 | QT | Quick-tune buttons (`quicktune.txt`) | verified by the owner |
+| 2.0 | Themes (System/Light/Dark + named, bottom-left selector), VFO/ATT/PRE/COMP, FM preset offset/tone/DCS, MOD after-disconnect targets | fake radio + GUI tests; owner to verify on hardware |
 
 ## Spec decisions (from the owner)
 
@@ -74,7 +75,7 @@ scope, CW/RTTY modes.
   next to PTT timeout with a dot: green < 1.5, yellow < 2.5, red >= 2.5,
   grey off-air. (A bar that switched to Po/SWR on TX confused the owner.)
 - **Layout**: Radio contains connection, tuning, presets and both PTT controls. Audio contains device and routing settings. Recording and control contains recording, CAT and HTTP settings. Tabs use direct layouts with no scroll areas. Verify fit with fifteen presets and the connection error banner. Display the connection failure once, in the header. Credential feedback shares a fixed-height slot beside Exit, with password on Radio and token on Recording and control.
-- **Presets**: up to 15 frequency-only buttons from a file containing `name, kHz` per line, names max 10 characters. The default is `quicktune.txt` in the state directory. Import remembers the chosen path. The file is checked every 0.5 seconds. Tests inject a temporary `quicktune_path`.
+- **Presets**: up to 15 buttons from a file containing `name, kHz[, mode[, offset[, tone/DCS]]]` per line, names max 10 characters. Offset and tone are FM only; without a mode a preset changes frequency only. The default is `quicktune.txt` in the state directory. Import remembers the chosen path. The file is checked every 0.5 seconds. Tests inject a temporary `quicktune_path`.
 - **Standby**: show state and disable tuning and TX. Use the radio's physical power control. Preserve session-level power handling and its regression tests.
 - `samplerate` removed from requirements (Windows build pain; linear
   resampling is inaudible at 48 kHz). PyAV stays for M4A.
@@ -101,6 +102,8 @@ scope, CW/RTTY modes.
 
 ```
 icomremote/
+  themes.py     colour themes: palette + small stylesheet per theme; System
+                follows the OS colour scheme (Qt.ColorScheme), named themes force it.
   gui.py        PySide6 window. Events from other threads arrive via a Qt
                 signal (_Bridge). App-wide event filter handles Space.
   session.py    RadioSession: one worker thread running asyncio; owns the
@@ -312,7 +315,7 @@ confirmed from a log. Hardening added (`tests/test_reliability.py`):
   `v*` tags attach archives to a release. This is the only Windows/Linux
   testing so far, and Windows results can be inspected by reading runs
   with `gh api repos/jeffreycentex/icom-remote-client-next/actions/runs`.
-- Version: `icomremote/__init__.py` `__version__` (0.9 = tag `v0.9`). Pushing a
+- Version: `icomremote/__init__.py` `__version__` (2.0 = tag `v2.0`). Pushing a
   `v*` tag makes the workflow attach the three archives to a GitHub Release.
 - If raw job logs are unavailable, `tests/ci_run.py` and `build.py` report results as annotations:
   `gh api repos/jeffreycentex/icom-remote-client-next/check-runs/<job id>/annotations`.

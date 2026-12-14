@@ -160,6 +160,31 @@ class IcomService:
         return self.radio.control_tune(filt=filt)
 
     @command
+    def apply_preset(self, freq_hz, mode=None, data=None, offset_hz=None, tone=None):
+        return self.radio.apply_preset(freq_hz=freq_hz, mode=mode, data=data,
+                                       offset_hz=offset_hz, tone=tone)
+
+    @command
+    def select_vfo(self, which):
+        return self.radio.select_vfo(which)
+
+    @command
+    def set_attenuator(self, on):
+        return self.radio.set_attenuator(on)
+
+    @command
+    def set_preamp(self, val):
+        return self.radio.set_preamp(val)
+
+    @command
+    def set_comp(self, on):
+        return self.radio.set_comp(on)
+
+    @command
+    def set_comp_level(self, percent):
+        return self.radio.set_comp_level(percent)
+
+    @command
     def set_dsp(self, name, value):
         return self.radio.set_dsp(name, value)
 
@@ -217,12 +242,16 @@ class IcomService:
         return self.radio.restore_data_mod_now()
 
     @command
-    def configure_transmit(self, *, timeout=None, manage_data_mod=None, manage_data_off_mod=None):
+    def configure_transmit(self, *, timeout=None, manage_data_mod=None, manage_data_off_mod=None,
+                           data_mod_after=None, data_off_mod_after=None):
         if timeout is not None:
             value = float(timeout)
             if not math.isfinite(value) or not 10 <= value <= 600:
                 raise ValueError("PTT timeout must be between 10 and 600 seconds")
             self.radio.ptt_timeout = value
+        for setting, choice in (("data_mod", data_mod_after), ("data_off_mod", data_off_mod_after)):
+            if choice is not None:
+                self.radio.set_mod_disconnect_target(setting, choice)
         changes = {key: bool(value) for key, value in (
             ("data_mod", manage_data_mod), ("data_off_mod", manage_data_off_mod))
             if value is not None}

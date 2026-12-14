@@ -368,6 +368,8 @@ class TestGui(unittest.TestCase):
         self.assertTrue(self.pump_until(lambda: w.tx_level.value() > 0))
         self.assertTrue(self.pump_until(lambda: "SWR 1.5" in w.txmeter_label.text()))  # Po/SWR on TX
         self.assertIn("Output", w.txmeter_label.text())
+        self.assertIn("Output", w.po_meter.format())
+        self.assertIn("SWR 1.5", w.swr_meter.format())
         self.assertIn("#f1c40f", w.swr_dot.styleSheet())                              # 1.5: yellow
         w.ptt_btn.click()
         self.assertTrue(self.pump_until(lambda: not self.radio.ptt and w.tx_indicator.text() == "RX"))
@@ -504,6 +506,81 @@ class TestGui(unittest.TestCase):
         self.assertTrue(self.pump_until(lambda: w.connect_btn.text() == "Connect"))
         self.assertFalse(w.voice_arm.isChecked())
         self.assertEqual(self.radio.menu[b"\x00\x84"], 0x00)     # DATA OFF MOD back to MIC
+
+    def test_new_controls_presets_and_mod_after_disconnect(self):
+        from icomremote import civ
+        w = self.w
+        self.assertEqual(w.data_mod_after.currentData(), "radio")
+        self.assertEqual(w.data_off_mod_after.currentData(), "radio")
+        w.data_mod_after.setCurrentIndex(w.data_mod_after.findData("MIC"))
+        w.data_off_mod_after.setCurrentIndex(w.data_off_mod_after.findData("MIC/USB"))
+        with open(self.quicktune, "w") as f:
+            f.write("2mRptr, 50100.0, FM, -600, 88.5\n")
+        self.assertTrue(self.pump_until(lambda: w.quicktune_box.isVisible(), 3))
+        p = self.radio.ports
+        w.radio.connect(ConnectionSpec("127.0.0.1", "beer", "beerbeer", p["control"], p["serial"], p["audio"]))
+        self.assertTrue(self.pump_until(lambda: w.vfo_b_btn.isEnabled() and
+                                        w.radio.mods["data_mod"]["value"] == 0x05))
+
+        # Bigger tuning +/- buttons
+        start_hz = self.radio.freq_hz
+        w.tune_up_btn.click()
+        self.assertTrue(self.pump_until(lambda: self.radio.freq_hz == start_hz + 1000))
+        w.tune_down_btn.click()
+        self.assertTrue(self.pump_until(lambda: self.radio.freq_hz == start_hz))
+
+        # VFO, ATT, PRE, COMP
+        w.vfo_b_btn.click()
+        self.assertTrue(self.pump_until(lambda: 0x01 in self.radio.vfo_writes))
+        w.att_btn.click()
+        self.assertTrue(self.pump_until(lambda: self.radio.attenuator == 0x20))
+        w.preamp_combo.setCurrentIndex(2)
+        self.assertTrue(self.pump_until(lambda: self.radio.preamp == 2))
+        w.comp_btn.click()
+        self.assertTrue(self.pump_until(lambda: self.radio.comp == 1))
+
+        # Preset with Mode + FM offset + Tone
+        w.quicktune_buttons[0].click()
+        self.assertTrue(self.pump_until(
+            lambda: self.radio.freq_hz == 50_100_000 and self.radio.mode == 0x05
+            and self.radio.duplex == civ.DUPLEX_MINUS and self.radio.offset_hz == 600_000
+            and self.radio.tone_on == 1 and self.radio.tone_bytes == b"\x00\x08\x85", 3))
+
+        # Disconnect writes the user's chosen DATA MOD / DATA OFF MOD targets
+        w._connect_clicked()
+        self.assertTrue(self.pump_until(lambda: w.connect_btn.text() == "Connect"))
+        self.assertEqual(self.radio.menu[b"\x00\x85"], 0x00)     # MIC
+        self.assertEqual(self.radio.menu[b"\x00\x84"], 0x03)     # MIC+USB
+
+    def test_system_light_and_dark_theme(self):
+        from PySide6.QtGui import QPalette
+        from icomremote.gui import apply_theme
+        apply_theme(self.app, dark=True)
+        self.assertLess(self.app.palette().color(QPalette.Window).lightness(), 128)
+        apply_theme(self.app, dark=False)
+        self.assertGreater(self.app.palette().color(QPalette.Window).lightness(), 128)
+
+    def test_theme_override_is_saved(self):
+        from PySide6.QtGui import QPalette
+        w = self.w
+        self.assertEqual(w.theme_combo.currentData(), "system")
+        w.theme_combo.setCurrentIndex(w.theme_combo.findData("dark"))
+        self.assertLess(self.app.palette().color(QPalette.Window).lightness(), 128)
+        self.assertEqual(w.settings.value("theme"), "dark")
+        w.theme_combo.setCurrentIndex(w.theme_combo.findData("light"))
+        self.assertGreater(self.app.palette().color(QPalette.Window).lightness(), 128)
+        self.assertEqual(w.settings.value("theme"), "light")
+        w.theme_combo.setCurrentIndex(w.theme_combo.findData("nord"))
+        self.assertEqual(self.app.palette().color(QPalette.Window).name(), "#2e3440")
+        self.assertEqual(w.settings.value("theme"), "nord")
+        w.theme_combo.setCurrentIndex(w.theme_combo.findData("system"))
+        self.assertEqual(w.settings.value("theme"), "system")
+        # Selector sits in the bottom-left corner, below the tabs.
+        w.show()
+        self.app.processEvents()
+        corner = w.theme_combo.mapTo(w, w.theme_combo.rect().topLeft())
+        self.assertLess(corner.x(), w.width() // 4)
+        self.assertGreater(corner.y(), w.tabs.mapTo(w, w.tabs.rect().bottomLeft()).y())
 
 
 def tearDownModule():

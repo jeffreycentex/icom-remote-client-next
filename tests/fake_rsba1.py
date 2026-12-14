@@ -137,6 +137,19 @@ class FakeRadio:
         self.civ_order = []
         self.rf_power = 128                  # 0..255
         self.rf_power_writes = []
+        self.attenuator = 0x00
+        self.preamp = 0
+        self.comp = 0
+        self.comp_level = 128
+        self.vfo_writes = []
+        self.duplex = civ.DUPLEX_SIMPLEX
+        self.offset_hz = 600_000
+        self.tone_on = 0
+        self.tsql_on = 0
+        self.dcs_on = 0
+        self.tone_bytes = b""
+        self.tsql_bytes = b""
+        self.dcs_bytes = b""
         self.tuner = 0x01
         self.tune_seconds = tune_seconds
         self.tune_result = tune_result       # tuner state after a tune cycle (1 = matched, 0 = failed)
@@ -401,6 +414,50 @@ class FakeRadio:
             self.rf_power = civ.decode_level(payload[1:3])
             self.rf_power_writes.append(self.rf_power)
             return echo + [mk(civ.OK)]
+        if cmd == 0x14 and payload[:1] == b"\x09":
+            if len(payload) == 1:
+                return echo + [mk(0x14, 0x09, civ.encode_level(self.comp_level))]
+            self.comp_level = civ.decode_level(payload[1:3])
+            return echo + [mk(civ.OK)]
+        if cmd == 0x07 and len(payload) >= 1:
+            self.vfo_writes.append(payload[0])
+            return echo + [mk(civ.OK)]
+        if cmd == 0x11:
+            if not payload:
+                return echo + [mk(0x11, None, bytes([self.attenuator]))]
+            self.attenuator = payload[0]
+            return echo + [mk(civ.OK)]
+        if cmd == 0x16 and payload[:1] == b"\x02":
+            if len(payload) == 1:
+                return echo + [mk(0x16, 0x02, bytes([self.preamp]))]
+            self.preamp = payload[1]
+            return echo + [mk(civ.OK)]
+        if cmd == 0x16 and payload[:1] == b"\x44":
+            if len(payload) == 1:
+                return echo + [mk(0x16, 0x44, bytes([self.comp]))]
+            self.comp = payload[1]
+            return echo + [mk(civ.OK)]
+        if cmd == 0x0F:
+            if not payload:
+                return echo + [mk(0x0F, None, bytes([self.duplex]))]
+            self.duplex = payload[0]
+            return echo + [mk(civ.OK)]
+        if cmd == 0x0C:
+            return echo + [mk(0x0C, None, civ.encode_offset(self.offset_hz))]
+        if cmd == 0x0D and len(payload) >= 3:
+            self.offset_hz = civ.decode_offset(payload[:3])
+            return echo + [mk(civ.OK)]
+        if cmd == 0x16 and payload[:1] in (b"\x42", b"\x43", b"\x4B"):
+            attr = {0x42: "tone_on", 0x43: "tsql_on", 0x4B: "dcs_on"}[payload[0]]
+            if len(payload) == 1:
+                return echo + [mk(0x16, payload[0], bytes([getattr(self, attr)]))]
+            setattr(self, attr, payload[1])
+            return echo + [mk(civ.OK)]
+        if cmd == 0x1B and len(payload) >= 1:
+            attr = {0x00: "tone_bytes", 0x01: "tsql_bytes", 0x02: "dcs_bytes"}.get(payload[0])
+            if attr and len(payload) >= 4:
+                setattr(self, attr, bytes(payload[1:4]))
+                return echo + [mk(civ.OK)]
         if cmd == 0x15 and payload[:1] in (b"\x11", b"\x12"):
             on_air = self.ptt or self.tuner == 0x02
             if payload[:1] == b"\x11":
