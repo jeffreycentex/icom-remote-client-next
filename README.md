@@ -1,6 +1,6 @@
-# Icom Remote Next
+# Icom Remote
 
-Icom Remote Next is an open-source Python implementation of the RS-BA1 network
+Icom Remote is an open-source Python implementation of the RS-BA1 network
 protocol for Windows, macOS, and Linux. It builds on the protocol implementation
 in [kappanhang](https://github.com/nonoo/kappanhang), rewritten in Python and
 integrated with a desktop interface for connecting directly to an Icom
@@ -16,9 +16,9 @@ from remote sites, working both voice and digital traffic through the station's
 radio. Switching between remote voice operation and data from a computer at the
 radio is part of that everyday workflow.
 
-![Icom Remote Next Radio tab](docs/screenshot-macos.png)
+![Icom Remote Radio tab](docs/screenshot-macos.png)
 
-*Version 2.0 on macOS with the Light theme. All screenshots in this guide use a simulated
+*Version 2.0.1 with the Light theme. All screenshots in this guide use a simulated
 IC-7300MK2 with demonstration settings and sample text or transfer states.
 No private traffic or real login credentials are shown.*
 
@@ -49,12 +49,12 @@ WSJT-X, or MS-DMT can provide transmit audio and use the client's rig control.
 - [Download and install](#download-and-install)
 - [Run from source or the console](#run-from-source-or-the-console)
 - [Connect to a radio](#connect-to-a-radio)
-- [Audio routing](#audio-routing)
+- [Audio routing and recording](#audio-routing-and-recording)
 - [Voice, data, and transmit controls](#voice-data-and-transmit-controls)
 - [DSP and custom receive filters](#dsp-and-custom-receive-filters)
+- [Automation (CAT and HTTP API)](#automation-cat-and-http-api)
 - [Data decoding](#data-decoding)
 - [FLAMP messages and files](#flamp-messages-and-files)
-- [Recording and rig control](#recording-and-rig-control)
 - [Logs and troubleshooting](#logs-and-troubleshooting)
 - [Development and tests](#development-and-tests)
 
@@ -118,7 +118,7 @@ MinGW GCC.
 ```sh
 git clone https://github.com/jeffreycentex/icom-remote-client-next.git
 cd icom-remote-client-next
-git checkout v2.0
+git checkout v2.0.1
 python -m venv .venv
 ```
 
@@ -206,8 +206,9 @@ On the Transmit row, **COMP** switches the speech compressor and its slider sets
 the compressor level. **TX Meters** shows output power and SWR while
 transmitting.
 
-**Import presets…** loads up to 15 buttons from a text file, and
-**Edit presets…** edits them in a table and saves the file. Each line is
+Use the **Presets** menu to manage up to 15 buttons: **Import presets…** loads
+a text file, **Edit presets…** edits them in a table and saves the file, and
+**Export presets…** saves the current presets to a new file. Each line is
 `name, kHz[, mode[, offset[, tone]]]`, with names up to 10 characters. Blank
 lines and lines beginning with `#` are ignored.
 
@@ -232,24 +233,23 @@ The selected file is remembered and watched for changes. The default file is
 
 ### Themes
 
-The **Theme** selector in the bottom-left corner defaults to **System**, which
-follows the operating system's light or dark appearance and switches with it.
-Choose **Light**, **Dark**, or a named scheme (GitHub Light/Dark, Catppuccin
-Latte/Mocha, Nord, Dracula, One Dark, Monokai) to override it. The choice is
-saved.
+The **Theme** menu defaults to **System**, which follows the operating system's
+light or dark appearance and switches with it. Choose **Light**, **Dark**, or a
+named scheme (GitHub Light/Dark, Catppuccin Latte/Mocha, Nord, Dracula, One
+Dark, Monokai) to override it. The choice is saved.
 
-![Radio tab with the Dark theme](docs/screenshot-dark.png)
+![Radio tab with the Catppuccin Mocha theme](docs/screenshot-dark.png)
 
-## Audio routing
+## Audio routing and recording
 
-The **Audio** tab selects receive outputs, a transmit input, gains, and the
-radio's modulation-source settings. Both receive selectors work on Windows,
-macOS, and Linux.
+The **Audio** tab selects receive outputs, a transmit input, the radio's
+modulation-source settings, and received-audio recording. Both receive
+selectors work on Windows, macOS, and Linux.
 
 <details>
 <summary>Audio tab screenshot</summary>
 
-![Audio tab with two receive outputs](docs/screenshot-audio.png)
+![Audio tab with receive outputs, transmit routing, and recording](docs/screenshot-audio.png)
 
 </details>
 
@@ -408,9 +408,8 @@ Arming starts off and is cleared on disconnect. A CAT client's PTT is released
 if that client disconnects. Repeated key-down requests do not extend the timeout.
 
 The **RX/TX** indicator follows radio readback. The **Signal** bar stays a
-receive meter; the **TX Meters** bars and the **Output / SWR** readout show
-transmit measurements, retaining the last reading after transmission. The SWR dot is green below 1.5, yellow below 2.5, red at
-2.5 or above, and grey when off air.
+receive meter; the **TX Meters** bars show output power and SWR while
+transmitting, retaining the last reading after transmission.
 
 ### Switching between LAN and local USB audio
 
@@ -542,18 +541,19 @@ CRC, reception size, and decompression limits. Saving preserves existing files
 using numbered collision names. After fixing a folder or write error, use
 **Save selected** to retry.
 
-## Recording and rig control
+## Automation (CAT and HTTP API)
 
-Use **Recording and control** for recording, Hamlib rigctld, and the HTTP API.
+Use **Automation** for Hamlib rigctld and the local HTTP API. Recording
+controls are on the **Audio** tab.
 
 <details>
-<summary>Recording and control tab screenshot</summary>
+<summary>Automation tab screenshot</summary>
 
-![Recording formats and local rig-control servers](docs/screenshot-recording-control.png)
+![Hamlib rigctld and local HTTP API controls](docs/screenshot-automation.png)
 
 </details>
 
-### Record received audio
+### Record received audio (Audio tab)
 
 Choose a folder and **WAV**, **M4A**, or **MP4**, then click **Record**.
 WAV uses 16-bit PCM at 48 kHz. M4A/MP4 uses AAC and requires PyAV, which is

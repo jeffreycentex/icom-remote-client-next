@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.0.1 — 2026-12-20
+
+- Renamed the window title and header to **Icom Remote** (settings and state
+  paths remain unchanged).
+- Added a menu bar (**File**, **Presets**, **Theme**):
+  - **File → Exit** replaces the bottom Exit button.
+  - **Presets → Edit presets…**, **Import presets…**, and the new
+    **Export presets…** replace the preset buttons on the Radio tab.
+  - **Theme** moves the theme selector from the bottom bar into the menu.
+- Reorganized tabs to match KiwiSDR Remote: **Radio**, **Audio** (now
+  including **Record received audio**), **DSP**, **Automation** (**Hamlib
+  rigctld** and **Remote control API**), **Data**, **FLAMP**, and **Log**.
+- Moved radio model / CI-V / RTT status into the bottom status bar and
+  removed duplicate connection text and bottom Output/SWR text so the Radio
+  box stays steady on connect and disconnect.
+- Refined theme styling so tab panes use the theme's window background with
+  clear group-box separation and colorblind-safe button and badge contrast.
+
 ## v2.0 — 2026-12-13
 
 - Added colour themes. **System** (default) follows the operating system's

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QIODevice, QObject, QSaveFile, QSettings, QStandardPaths, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
+from PySide6.QtGui import QActionGroup, QColor, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
@@ -98,7 +98,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         app = QApplication.instance()
         self.setWindowIcon(QIcon(str(Path(__file__).with_name("assets") / "radio.svg")))
-        self.setWindowTitle("Icom Remote Next %s" % __version__)
+        self.setWindowTitle("Icom Remote %s" % __version__)
         self.settings = settings if settings is not None else QSettings("IcomRemoteNext", "Icom Remote Next")
         self._theme_choice = str(self.settings.value("theme", "system"))
         if self._theme_choice not in THEME_CHOICES:
@@ -129,10 +129,12 @@ class MainWindow(QMainWindow):
         self._on_air = False             # radio transmitting or tuning: Po/SWR readout is live
         self._po = self._swr = None
 
+        self._build_menus()
+
         central = QWidget()
         root = QVBoxLayout(central)
         header = QHBoxLayout()
-        title = QLabel("Icom Remote Next")
+        title = QLabel("Icom Remote")
         font = QFont(title.font())
         font.setPointSize(font.pointSize() + 3)
         font.setBold(True)
@@ -159,10 +161,9 @@ class MainWindow(QMainWindow):
         quick_box = self._build_quicktune_box()
         for title, boxes in (
             ("Radio", (radio_box, tune_box, quick_box, tx_box)),
-            ("Audio", (self._build_audio_box(), self.tx_audio_box)),
-            ("Recording and control", (self._build_record_box(), self._build_rigctl_box(),
-                                      self._build_api_box())),
+            ("Audio", (self._build_audio_box(), self.tx_audio_box, self._build_record_box())),
             ("DSP", (self._build_dsp_box(), self._build_receive_filter_box())),
+            ("Automation", (self._build_rigctl_box(), self._build_api_box())),
             ("Data", (self._build_data_tab(),)),
             ("FLAMP", (self._build_flamp_tab(),)),
             ("Log", (self._build_log_box(),)),
@@ -176,29 +177,14 @@ class MainWindow(QMainWindow):
                 layout.addStretch(1)
             self.tabs.addTab(page, title)
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.resize(740, 760)
+        self.resize(740, 740)
         self.setMinimumSize(560, 460)
-        bottom = QHBoxLayout()
-        self.theme_combo = QComboBox()
-        self.theme_combo.setAccessibleName("Theme")
-        self.theme_combo.setToolTip("Colour theme. System follows the light/dark appearance of the OS.")
-        self.theme_combo.addItem("System", "system")
-        for key, theme in themes.THEMES.items():
-            self.theme_combo.addItem(theme.label, key)
-        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self._theme_choice)))
-        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
-        theme_label = QLabel("Theme")
-        theme_label.setBuddy(self.theme_combo)
-        bottom.addWidget(theme_label)
-        bottom.addWidget(self.theme_combo)
-        bottom.addStretch(1)
-        exit_btn = QPushButton("Exit")
-        exit_btn.setToolTip("Disconnect and close the application")
-        exit_btn.clicked.connect(self.close)          # closeEvent saves settings and shuts down
-        bottom.addWidget(exit_btn)
-        root.addLayout(bottom)
         self.setCentralWidget(central)
-        self.setStatusBar(QStatusBar())
+        bar = QStatusBar()
+        self.info_label = QLabel("Ready · Enter a radio address and connect")
+        self.info_label.setObjectName("subtleText")       # colour follows the theme
+        bar.addPermanentWidget(self.info_label, 1)
+        self.setStatusBar(bar)
 
         self._load_settings()
         for name, control in self.receive_filter_inputs.items():
@@ -234,12 +220,37 @@ class MainWindow(QMainWindow):
         finally:
             self._applying_theme = False
 
-    def _theme_changed(self, *_):
-        self._theme_choice = self.theme_combo.currentData() or "system"
+    def _theme_changed(self, choice):
+        self._theme_choice = choice if choice in THEME_CHOICES else "system"
         self.settings.setValue("theme", self._theme_choice)
         self._apply_system_theme(QApplication.instance())
 
     # ================================================================== layout
+    def _build_menus(self):
+        bar = self.menuBar()
+        file_menu = bar.addMenu("&File")
+        self.exit_action = file_menu.addAction("E&xit")
+        self.exit_action.triggered.connect(self.close)
+        presets_menu = bar.addMenu("&Presets")
+        self.edit_presets_action = presets_menu.addAction("&Edit presets…")
+        self.edit_presets_action.triggered.connect(self._edit_presets)
+        self.import_presets_action = presets_menu.addAction("&Import presets…")
+        self.import_presets_action.triggered.connect(self._import_frequencies)
+        self.export_presets_action = presets_menu.addAction("E&xport presets…")
+        self.export_presets_action.triggered.connect(self._export_presets)
+        theme_menu = bar.addMenu("&Theme")
+        self.theme_action_group = QActionGroup(self)
+        self.theme_action_group.setExclusive(True)
+        self.theme_actions = {}
+        for key, label in (("system", "System"),) + tuple((k, t.label) for k, t in themes.THEMES.items()):
+            act = theme_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(key)
+            act.setChecked(key == self._theme_choice)
+            act.triggered.connect(lambda _=False, k=key: self._theme_changed(k))
+            self.theme_action_group.addAction(act)
+            self.theme_actions[key] = act
+
     def _build_data_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -744,10 +755,6 @@ class MainWindow(QMainWindow):
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setObjectName("connectAction")
         self.connect_btn.clicked.connect(self._connect_clicked)
-        self.conn_label = QLabel("Disconnected", wordWrap=True)
-        self.conn_label.setTextFormat(Qt.PlainText)
-        self.info_label = QLabel("")
-        self.info_label.setObjectName("subtleText")       # colour follows the theme
         self.smeter = QProgressBar(minimum=0, maximum=S_MAX_RAW, textVisible=True)
         self.smeter.setFormat("—")
         self.smeter.setValue(0)
@@ -768,15 +775,13 @@ class MainWindow(QMainWindow):
         g.addWidget(QLabel("Password"), 2, 0)
         g.addWidget(self.password, 2, 1)
         g.addWidget(self.remember_pw, 2, 2, 1, 2)
-        g.addWidget(self.conn_label, 3, 0, 1, 4)
-        g.addWidget(self.info_label, 4, 0, 1, 4)
-        g.addWidget(QLabel("Signal"), 5, 0)
-        g.addWidget(self.smeter, 5, 1, 1, 3)
+        g.addWidget(QLabel("Signal"), 3, 0)
+        g.addWidget(self.smeter, 3, 1, 1, 3)
         meters = QHBoxLayout()
         meters.addWidget(self.po_meter, 1)
         meters.addWidget(self.swr_meter, 1)
-        g.addWidget(QLabel("TX Meters"), 6, 0)
-        g.addLayout(meters, 6, 1, 1, 3)
+        g.addWidget(QLabel("TX Meters"), 4, 0)
+        g.addLayout(meters, 4, 1, 1, 3)
         g.setColumnStretch(1, 1)
         return box
 
@@ -1087,21 +1092,10 @@ class MainWindow(QMainWindow):
         prow.addWidget(self.powered_tune_btn)
         prow.addWidget(self.tune_btn)
         g.addLayout(prow, 5, 0, 1, 5)
-        self.txmeter_label = QLabel("Output —   SWR —")
-        self.txmeter_label.setToolTip("Measured while transmitting or tuning; the last reading stays\n"
-                                      "shown afterwards. Output = percent of full power.")
-        self.swr_dot = QLabel()
-        self.swr_dot.setFixedSize(14, 14)
-        self.swr_dot.setToolTip("SWR: green < %.1f, yellow < %.1f, red ≥ %.1f; grey = not transmitting"
-                                % (SWR_YELLOW, SWR_RED, SWR_RED))
-        self._style_swr_dot(None)
         trow = QHBoxLayout()
         trow.addWidget(QLabel("PTT timeout"))
         trow.addWidget(self.ptt_timeout)
         trow.addSpacing(16)
-        trow.addWidget(self.txmeter_label)
-        trow.addWidget(self.swr_dot)
-        trow.addSpacing(12)
         trow.addWidget(self.tuner_label)
         trow.addStretch(1)
         g.addLayout(trow, 6, 0, 1, 5)
@@ -1183,21 +1177,7 @@ class MainWindow(QMainWindow):
         self._quicktune_entries = []
         self.quicktune_box = box
         box.hide()
-        holder = QWidget()
-        layout = QVBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Preset frequencies"))
-        header.addStretch(1)
-        self.edit_freq_btn = QPushButton("Edit presets…")
-        self.edit_freq_btn.clicked.connect(self._edit_presets)
-        header.addWidget(self.edit_freq_btn)
-        self.import_freq_btn = QPushButton("Import presets…")
-        self.import_freq_btn.clicked.connect(self._import_frequencies)
-        header.addWidget(self.import_freq_btn)
-        layout.addLayout(header)
-        layout.addWidget(box)
-        return holder
+        return box
 
     def _import_frequencies(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import preset frequencies", "", "Frequency files (*.txt *.csv);;All files (*)")
@@ -1212,6 +1192,23 @@ class MainWindow(QMainWindow):
         self._quicktune_stamp = ()
         self._check_quicktune()
         self.quicktune_box.setToolTip(path)
+
+    def _export_presets(self):
+        if not self._quicktune_entries:
+            QMessageBox.information(self, "Export preset frequencies", "There are no presets to export.")
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Export preset frequencies", "quicktune.txt",
+            "Frequency files (*.txt *.csv);;All files (*)")
+        if not name:
+            return
+        try:
+            with open(name, "w", encoding="utf-8") as f:
+                f.write(quicktune.format_presets(self._quicktune_entries))
+        except OSError as exc:
+            QMessageBox.warning(self, "Export preset frequencies", str(exc))
+            return
+        self.statusBar().showMessage("Presets exported to %s" % name, 5000)
 
 
     def _build_api_box(self):
@@ -1380,15 +1377,15 @@ class MainWindow(QMainWindow):
             self._last_connection_error = None
             error = None
             state = "STANDBY" if self.radio.power == "standby" else "CONNECTED"
-            color = "#92400e" if state == "STANDBY" else "#166534"
+            color = "#b45309" if state == "STANDBY" else "#1d4ed8"
         elif error or (self.radio.failed and not self._connection_cancelled):
             state = "FAILED · RETRYING" if running and not self.radio.failed else "CONNECTION FAILED"
-            color = "#991b1b"
+            color = "#b91c1c"
             error = error or "The radio connection failed."
         elif running:
-            state, color = "CONNECTING…", "#92400e"
+            state, color = "CONNECTING…", "#b45309"
         else:
-            state, color = "DISCONNECTED", "#526176"
+            state, color = "DISCONNECTED", "#475569"
         visual = (state, color)
         if visual != self._connection_visual_state:
             self.state_badge.setText(state)
@@ -1398,7 +1395,6 @@ class MainWindow(QMainWindow):
         self.connection_error.setText(("Connection failed: " + str(error)) if error else "")
         self.connection_error.setVisible(bool(error))
         self.connect_btn.setText("Disconnect" if running else "Connect")
-        self.conn_label.setVisible(not error)
 
     def _set_controls_enabled(self, on):
         for w in (self.freq, self.tune_down_btn, self.tune_up_btn, self.data_btn,
@@ -1768,8 +1764,8 @@ class MainWindow(QMainWindow):
     def _style_tx(self, tx):
         self.tx_indicator.setText("TX" if tx else "RX")
         self.tx_indicator.setStyleSheet(
-            "background: #c0392b; color: white; font-weight: bold; border-radius: 3px" if tx
-            else "background: #2e7d32; color: white; font-weight: bold; border-radius: 3px")
+            "background: #c0392b; color: white; font-weight: bold; border-radius: 3px; padding: 2px 6px;" if tx
+            else "background: #1d4ed8; color: white; font-weight: bold; border-radius: 3px; padding: 2px 6px;")
 
     def _restore_clicked(self, *_):
         try:
@@ -1876,30 +1872,14 @@ class MainWindow(QMainWindow):
         if on:
             self._po = self._swr = None
             self._show_tx_meter()
-        else:
-            self._style_swr_dot(None)         # keep the last numbers, grey dot
-
-    def _style_swr_dot(self, swr):
-        if swr is None:
-            color = "#9e9e9e"
-        elif swr < SWR_YELLOW:
-            color = "#2e7d32"
-        elif swr < SWR_RED:
-            color = "#f1c40f"
-        else:
-            color = "#c0392b"
-        self.swr_dot.setStyleSheet("background: %s; border-radius: 7px;" % color)
 
     def _show_tx_meter(self):
         po = civ.po_percent(self._po) if self._po is not None else None
         swr = civ.swr(self._swr) if self._swr is not None else None
-        self.txmeter_label.setText("Output %s   SWR %s" % ("%.0f %%" % po if po is not None else "—",
-                                                           "%.1f" % swr if swr is not None else "—"))
         self.po_meter.setValue(max(0, min(100, round(po))) if po is not None else 0)
         self.po_meter.setFormat("Output %.0f %%" % po if po is not None else "Output —")
         self.swr_meter.setValue(max(10, min(60, round(swr * 10))) if swr is not None else 10)
         self.swr_meter.setFormat("SWR %.1f" % swr if swr is not None else "SWR —")
-        self._style_swr_dot(swr if self._on_air else None)
 
     def _style_arm(self, armed):
         self.voice_arm.setText("Voice PTT armed: hold Space" if armed else "Arm voice PTT")
@@ -2112,8 +2092,8 @@ class MainWindow(QMainWindow):
             text, level = payload
             if level == "error" and not self.radio.connected and self.radio.running:
                 self._last_connection_error = text
-            self.conn_label.setText(text)
-            self.conn_label.setStyleSheet("color: #c0392b" if level == "error" else "")
+            elif text:
+                self.statusBar().showMessage(text, 5000)
         elif kind == "radio":
             lo, hi = self.radio.freq_limits
             self.freq.blockSignals(True)
@@ -2139,10 +2119,10 @@ class MainWindow(QMainWindow):
             else:
                 self.smeter.setValue(0)
                 self.smeter.setFormat("—")
+                self.info_label.setText("Ready · Enter a radio address and connect")
                 self.ptt_btn.setChecked(False)
                 self._style_tx(False)
                 self._set_on_air(False)
-                self.txmeter_label.setText("Output —   SWR —")
                 self.po_meter.setValue(0)
                 self.po_meter.setFormat("Output —")
                 self.swr_meter.setValue(10)
@@ -2244,7 +2224,7 @@ class MainWindow(QMainWindow):
 
 def run(argv, log_path=None):
     app = QApplication(argv)
-    app.setApplicationName("Icom Remote Next")
+    app.setApplicationName("Icom Remote")
     w = MainWindow(log_path=log_path)
     w.show()
     return app.exec()

@@ -120,13 +120,30 @@ class TestGui(unittest.TestCase):
         self.assertTrue(w.radio.connected)
 
     def test_operating_controls_stay_on_main_tab(self):
+        tab_names = [self.w.tabs.tabText(i) for i in range(self.w.tabs.count())]
+        self.assertEqual(tab_names, ["Radio", "Audio", "DSP", "Automation", "Data", "FLAMP", "Log"])
         radio_page = self.w.tabs.widget(0)
         audio_page = self.w.tabs.widget(1)
-        for control in (self.w.freq, self.w.ptt_btn, self.w.voice_arm,
-                        self.w.import_freq_btn, *self.w.quicktune_buttons):
+        automation_page = self.w.tabs.widget(3)
+        for control in (self.w.freq, self.w.ptt_btn, self.w.voice_arm, *self.w.quicktune_buttons):
             self.assertTrue(radio_page.isAncestorOf(control))
-        for control in (self.w.device_combo, self.w.tx_combo, self.w.tx_gain):
+        for control in (self.w.device_combo, self.w.tx_combo, self.w.tx_gain, self.w.rec_btn):
             self.assertTrue(audio_page.isAncestorOf(control))
+        for control in (self.w.rig_enable, self.w.api_enable):
+            self.assertTrue(automation_page.isAncestorOf(control))
+        self.assertTrue(self.w.statusBar().isAncestorOf(self.w.info_label))
+        self.assertFalse(radio_page.isAncestorOf(self.w.info_label))
+        self.assertGreater(self.w.freq.findChild(type(self.w.host)).height(), 20)
+        self.assertFalse(hasattr(self.w, "conn_label"))
+        self.assertFalse(hasattr(self.w, "txmeter_label"))
+        self.assertFalse(hasattr(self.w, "swr_dot"))
+        self.assertTrue(self.w.windowTitle().startswith("Icom Remote "))
+        self.assertNotIn("Next", self.w.windowTitle())
+        menu_actions = [a for m in self.w.menuBar().actions() if m.menu() for a in m.menu().actions()]
+        self.assertIn(self.w.exit_action, menu_actions)
+        self.assertIn(self.w.edit_presets_action, menu_actions)
+        self.assertIn(self.w.import_presets_action, menu_actions)
+        self.assertIn(self.w.export_presets_action, menu_actions)
 
     def test_switching_tabs_releases_and_disarms_voice(self):
         from unittest.mock import patch
@@ -364,17 +381,13 @@ class TestGui(unittest.TestCase):
         self.assertTrue(self.pump_until(lambda: self.radio.data and w.radio._tx_source is not None))
         w.ptt_btn.click()
         self.assertTrue(self.pump_until(lambda: self.radio.ptt and w.tx_indicator.text() == "TX"),
-                        "not keyed; status: %r / %r" % (w.statusBar().currentMessage(), w.conn_label.text()))
+                        "not keyed; status: %r" % (w.statusBar().currentMessage(),))
         self.assertTrue(self.pump_until(lambda: w.tx_level.value() > 0))
-        self.assertTrue(self.pump_until(lambda: "SWR 1.5" in w.txmeter_label.text()))  # Po/SWR on TX
-        self.assertIn("Output", w.txmeter_label.text())
+        self.assertTrue(self.pump_until(lambda: "SWR 1.5" in w.swr_meter.format()))  # Po/SWR on TX
         self.assertIn("Output", w.po_meter.format())
-        self.assertIn("SWR 1.5", w.swr_meter.format())
-        self.assertIn("#f1c40f", w.swr_dot.styleSheet())                              # 1.5: yellow
         w.ptt_btn.click()
         self.assertTrue(self.pump_until(lambda: not self.radio.ptt and w.tx_indicator.text() == "RX"))
-        self.assertTrue(self.pump_until(lambda: "#9e9e9e" in w.swr_dot.styleSheet()))  # grey on RX
-        self.assertIn("SWR 1.5", w.txmeter_label.text())                              # last reading kept
+        self.assertIn("SWR 1.5", w.swr_meter.format())                               # last reading kept
 
         # ---- RF power and TUNE
         self.assertTrue(self.pump_until(lambda: w.rf_power_label.text() == "50 %"))  # 128/255 from the radio
@@ -445,6 +458,13 @@ class TestGui(unittest.TestCase):
         self.assertTrue(self.pump_until(lambda: self.radio.freq_hz == 7_015_000))
         time.sleep(0.3)
         self.assertEqual((self.radio.mode, self.radio.data, self.radio.filt), mode)   # frequency only
+        from unittest.mock import patch
+        export_path = os.path.join(self.tmp, "exported-presets.txt")
+        with patch("icomremote.gui.QFileDialog.getSaveFileName", return_value=(export_path, "")):
+            w.export_presets_action.trigger()
+        exported = open(export_path, encoding="utf-8").read()
+        self.assertIn("40mFT8, 7074.000", exported)
+        self.assertIn("Preset 15, 7015.000", exported)
         os.remove(self.quicktune)
         self.assertTrue(self.pump_until(lambda: not w.quicktune_box.isVisible(), 3))
 
@@ -563,24 +583,19 @@ class TestGui(unittest.TestCase):
     def test_theme_override_is_saved(self):
         from PySide6.QtGui import QPalette
         w = self.w
-        self.assertEqual(w.theme_combo.currentData(), "system")
-        w.theme_combo.setCurrentIndex(w.theme_combo.findData("dark"))
+        self.assertTrue(w.theme_actions["system"].isChecked())
+        w.theme_actions["dark"].trigger()
         self.assertLess(self.app.palette().color(QPalette.Window).lightness(), 128)
         self.assertEqual(w.settings.value("theme"), "dark")
-        w.theme_combo.setCurrentIndex(w.theme_combo.findData("light"))
+        w.theme_actions["light"].trigger()
         self.assertGreater(self.app.palette().color(QPalette.Window).lightness(), 128)
         self.assertEqual(w.settings.value("theme"), "light")
-        w.theme_combo.setCurrentIndex(w.theme_combo.findData("nord"))
+        w.theme_actions["nord"].trigger()
         self.assertEqual(self.app.palette().color(QPalette.Window).name(), "#2e3440")
         self.assertEqual(w.settings.value("theme"), "nord")
-        w.theme_combo.setCurrentIndex(w.theme_combo.findData("system"))
+        w.theme_actions["system"].trigger()
         self.assertEqual(w.settings.value("theme"), "system")
-        # Selector sits in the bottom-left corner, below the tabs.
-        w.show()
-        self.app.processEvents()
-        corner = w.theme_combo.mapTo(w, w.theme_combo.rect().topLeft())
-        self.assertLess(corner.x(), w.width() // 4)
-        self.assertGreater(corner.y(), w.tabs.mapTo(w, w.tabs.rect().bottomLeft()).y())
+        self.assertFalse(hasattr(w, "theme_combo"))
 
 
 def tearDownModule():

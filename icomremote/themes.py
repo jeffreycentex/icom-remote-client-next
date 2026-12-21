@@ -84,29 +84,55 @@ def palette(theme):
 
 
 def stylesheet(theme):
-    amber = ("background: #78350f; color: #fef3c7; border: 1px solid #d97706;" if theme.dark
-             else "background: #fef3c7; color: #92400e; border: 1px solid #b45309;")
+    amber = ("background: #78350f; color: #fef3c7; border: 2px solid #f59e0b;" if theme.dark
+             else "background: #fef3c7; color: #78350f; border: 2px solid #b45309;")
+    btn_border = QColor(theme.mid).lighter(125).name() if theme.dark else QColor(theme.mid).darker(115).name()
+    btn_hover = QColor(theme.button).lighter(118).name() if theme.dark else QColor(theme.button).darker(106).name()
+    btn_pressed = QColor(theme.button).darker(115).name() if theme.dark else QColor(theme.button).darker(112).name()
+    btn_disabled_bg = theme.base if theme.dark else theme.alt
+    tab_bg = theme.base if theme.dark else theme.alt
     return """
-        QGroupBox { font-weight: 600; border: 1px solid palette(mid);
-                    border-radius: 6px; margin-top: 8px; padding: 9px 7px 5px; }
+        QTabWidget::pane { background: %(window)s; border: 1px solid %(mid)s;
+                           border-radius: 4px; top: -1px; }
+        QTabBar::tab { background: %(tab_bg)s; color: %(subtext)s;
+                       border: 1px solid %(mid)s; border-bottom: none;
+                       border-top-left-radius: 4px; border-top-right-radius: 4px;
+                       padding: 5px 11px; margin-right: 2px; }
+        QTabBar::tab:selected { background: %(window)s; color: %(text)s;
+                                border-color: %(btn_border)s; font-weight: 600; }
+        QTabBar::tab:hover:!selected { background: %(button)s; color: %(text)s; }
+        QGroupBox { font-weight: 600; border: 1px solid %(btn_border)s;
+                    border-radius: 6px; margin-top: 9px; padding: 10px 8px 6px;
+                    background: %(window)s; }
         QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-        QPushButton { min-height: 22px; padding: 2px 9px; }
+        QPushButton { background: %(button)s; color: %(text)s;
+                      border: 1px solid %(btn_border)s; border-radius: 4px;
+                      min-height: 22px; padding: 2px 9px; }
+        QPushButton:hover { background: %(btn_hover)s; border-color: %(accent)s; }
+        QPushButton:pressed { background: %(btn_pressed)s; }
         QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { min-height: 22px; }
+        QProgressBar { border: 1px solid %(btn_border)s; border-radius: 4px;
+                       background: %(base)s; color: %(text)s; text-align: center; }
+        QProgressBar::chunk { background: %(accent)s; border-radius: 3px; }
         QPushButton:checked { background: %(checked)s; color: %(text)s;
-                              border: 1px solid %(accent)s; border-radius: 4px; }
+                              border: 2px solid %(accent)s; border-radius: 4px;
+                              font-weight: 600; }
         QPushButton#connectAction { background: %(accent)s; color: %(accent_text)s;
                                     border: 1px solid %(accent)s; border-radius: 4px;
                                     font-weight: 600; }
         QPushButton#connectAction:hover { background: %(accent_hover)s; }
         QPushButton#recordAction:checked, QPushButton#pttAction:checked {
-            background: %(red)s; color: white; border: 1px solid %(red)s;
+            background: %(red)s; color: white; border: 2px solid %(red)s;
             border-radius: 4px; font-weight: 600; }
         QPushButton#voiceArmAction:checked { %(amber)s border-radius: 4px; font-weight: 600; }
         QLabel#subtleText { color: %(subtext)s; }
-        QPushButton:disabled { color: %(subtext)s; background: %(alt)s;
+        QPushButton:disabled { color: %(subtext)s; background: %(btn_disabled_bg)s;
                                border: 1px solid %(mid)s; border-radius: 4px; }
     """ % {
-        "checked": _rgba(theme.accent, 90 if theme.dark else 50), "text": theme.text,
+        "window": theme.window, "base": theme.base, "button": theme.button,
+        "tab_bg": tab_bg, "btn_border": btn_border, "btn_hover": btn_hover,
+        "btn_pressed": btn_pressed, "btn_disabled_bg": btn_disabled_bg,
+        "checked": _rgba(theme.accent, 95 if theme.dark else 55), "text": theme.text,
         "accent": theme.accent, "accent_text": theme.accent_text,
         "accent_hover": _rgba(theme.accent, 220), "red": theme.red, "amber": amber,
         "subtext": theme.subtext, "alt": theme.alt, "mid": theme.mid,
