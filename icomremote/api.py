@@ -349,7 +349,9 @@ class ApiServer:
 
     def stop(self):
         if self._httpd is not None:
-            self.service.radio.close_audio_streams()
+            radio = getattr(self.service, "radio", None)
+            if radio is not None:
+                radio.close_audio_streams()
             self._httpd.close_clients()
             self._httpd.shutdown()
             self._httpd.server_close()
