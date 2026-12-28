@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget)
 
 from . import __version__, civ, quicktune, themes
-from .digital import DATA_MODES
+from .digital import DATA_MODES, TX_MODES, validate_callsign
+from .flamp import format_fill_request
 from .api import DEFAULT_PORT as API_DEFAULT_PORT, ApiServer
 from .rigctld import RigctldServer
 from .service import ApiError, IcomService, default_record_dir
@@ -124,6 +125,8 @@ class MainWindow(QMainWindow):
         self._space_owner = object()     # identifies space-bar keying to the session
         self._space_down = False
         self._data_active = False
+        self._data_tx_active = False
+        self._data_detected_mode = None
         self._data_session = 0
         self._flamp_transfers = []
         self._on_air = False             # radio transmitting or tuning: Po/SWR readout is live
@@ -269,6 +272,14 @@ class MainWindow(QMainWindow):
         sweetspot_label.setBuddy(self.data_sweetspot)
         controls.addWidget(sweetspot_label)
         controls.addWidget(self.data_sweetspot)
+        self.data_callsign = QLineEdit(placeholderText="Required for TX")
+        self.data_callsign.setMaximumWidth(110)
+        self.data_callsign.setAccessibleName("Station callsign")
+        self.data_callsign.setToolTip("Mandatory for digital transmit (appended as 'de CALLSIGN' and used in FLAMP fill requests)")
+        call_label = QLabel("Callsign")
+        call_label.setBuddy(self.data_callsign)
+        controls.addWidget(call_label)
+        controls.addWidget(self.data_callsign)
         self.data_start = QPushButton("Start decoding")
         self.data_start.clicked.connect(self._toggle_data)
         controls.addWidget(self.data_start)
@@ -312,22 +323,105 @@ class MainWindow(QMainWindow):
         self.data_text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         self.data_text.setAccessibleName("Decoded digital text")
         self.data_text.setPlaceholderText("Decoded text will appear here.")
-        layout.addWidget(self.data_text, 1)
-        clear = QPushButton("Clear text")
+        layout.addWidget(self.data_text, 3)
+        self.data_tx_text = QPlainTextEdit()
+        self.data_tx_text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.data_tx_text.setAccessibleName("Digital text to transmit")
+        self.data_tx_text.setPlaceholderText("Type check-in or fill request… (ends with 'de CALLSIGN')")
+        self.data_tx_text.setMaximumHeight(90)
+        layout.addWidget(self.data_tx_text, 1)
+        tx_row = QHBoxLayout()
+        self.data_txid = QCheckBox("TxID")
+        self.data_txid.setToolTip("Send an RSID mode announcement before transmitting")
+        tx_row.addWidget(self.data_txid)
+        self.data_tx_send = QPushButton("Transmit")
+        self.data_tx_send.setEnabled(False)
+        self.data_tx_send.clicked.connect(self._send_data_tx)
+        tx_row.addWidget(self.data_tx_send)
+        self.data_tx_abort = QPushButton("Abort TX")
+        self.data_tx_abort.setEnabled(False)
+        self.data_tx_abort.clicked.connect(self._abort_data_tx)
+        tx_row.addWidget(self.data_tx_abort)
+        tx_row.addStretch(1)
+        clear = QPushButton("Clear RX")
         clear.clicked.connect(self.data_text.clear)
-        layout.addWidget(clear, alignment=Qt.AlignRight)
+        tx_row.addWidget(clear)
+        layout.addLayout(tx_row)
         self.data_mode.currentTextChanged.connect(self._data_mode_changed)
         self.data_source.currentIndexChanged.connect(self._data_source_changed)
         self.data_squelch.toggled.connect(self._data_squelch_changed)
         self.data_threshold.valueChanged.connect(self._data_squelch_changed)
+        self.data_callsign.editingFinished.connect(self._normalize_callsign)
+        self.data_callsign.textChanged.connect(self._update_data_tx_controls)
+        self.data_tx_text.textChanged.connect(self._update_data_tx_controls)
         self._data_mode_changed()
         self._data_source_changed()
+        self._update_data_tx_controls()
         return page
+
+    def _normalize_callsign(self):
+        text = self.data_callsign.text().strip().upper()
+        if text != self.data_callsign.text():
+            self.data_callsign.setText(text)
+
+    def _effective_data_tx_mode(self):
+        mode = self.data_mode.currentText()
+        if mode in TX_MODES:
+            return mode, self.data_sweetspot.value()
+        if mode == "Auto (RSID)" and self._data_detected_mode in TX_MODES:
+            return self._data_detected_mode, self.data_sweetspot.value()
+        return None, None
+
+    def _data_tx_block_reason(self):
+        if self._data_tx_active:
+            return "Digital transmit is already active"
+        if not self.radio.connected or self.radio.power != "on":
+            return "Connect to a powered-on radio to transmit"
+        if not self.radio.rig.data:
+            return "Switch radio to a DATA mode (e.g. USB-D) to transmit"
+        if self.radio.ptt or self.radio.tx or self.radio.low_tuning:
+            return "Radio is currently transmitting"
+        mode, _ = self._effective_data_tx_mode()
+        if mode is None:
+            return "Select a mode (or wait for an RSID detection) to transmit"
+        try:
+            validate_callsign(self.data_callsign.text())
+        except ValueError as error:
+            return str(error)
+        if not self.data_tx_text.toPlainText().strip():
+            return "Enter text to transmit"
+        return None
+
+    def _update_data_tx_controls(self, *_):
+        reason = self._data_tx_block_reason()
+        self.data_tx_send.setEnabled(reason is None)
+        self.data_tx_send.setToolTip(reason or "Encode and transmit in DATA mode")
+        self.data_tx_abort.setEnabled(self._data_tx_active)
+
+    def _send_data_tx(self):
+        self._normalize_callsign()
+        mode, center = self._effective_data_tx_mode()
+        if mode is None:
+            self.data_status.setText("Select a mode (or wait for an RSID detection) to transmit")
+            return
+        try:
+            result = self.service.transmit_data(
+                mode, center, self.data_tx_text.toPlainText(),
+                self.data_callsign.text(), txid=self.data_txid.isChecked())
+        except (ValueError, RuntimeError, PttRefused, NotConnected, OSError) as error:
+            self.data_status.setText(str(error))
+            return
+        self._append_data_text("\n--- TX (%s) ---\n%s" % (result["label"], result["message"]))
+        self.data_tx_text.clear()
+
+    def _abort_data_tx(self):
+        self.service.abort_data_tx()
 
     def _data_mode_changed(self, *_):
         half = DATA_MODES[self.data_mode.currentText()] / 2
         self.data_sweetspot.setRange(half + 1, 3000 - half - 1)
         self.data_sweetspot.setEnabled(not self._data_active and self.data_mode.currentText() != "Auto (RSID)")
+        self._update_data_tx_controls()
 
     def _data_source_changed(self, *_):
         file_input = self.data_source.currentIndex() == 1
@@ -335,9 +429,14 @@ class MainWindow(QMainWindow):
         self.data_choose_file.setEnabled(file_input and not self._data_active)
 
     def _choose_data_file(self):
+        start = self.data_file.text() or self.rec_dir.text()
+        if sys.platform == "darwin":
+            # macOS NSOpenPanel greys out files when a filter includes unregistered UTTypes like .ogg.
+            filt = "All files (*);;Audio recordings (*.wav *.m4a *.mp4 *.mp3)"
+        else:
+            filt = "Audio recordings (*.wav *.m4a *.mp4 *.flac *.ogg *.mp3);;All files (*)"
         filename, _ = QFileDialog.getOpenFileName(
-            self, "Choose audio to decode", self.data_file.text(),
-            "Audio recordings (*.wav *.m4a *.mp4 *.flac *.ogg *.mp3);;All files (*)")
+            self, "Choose audio to decode", start, filt)
         if filename:
             self.data_file.setText(filename)
 
@@ -419,8 +518,13 @@ class MainWindow(QMainWindow):
         self.flamp_clear = QPushButton("Clear selected transfer")
         self.flamp_clear.setEnabled(False)
         self.flamp_clear.clicked.connect(self._clear_flamp)
+        self.flamp_fill_request = QPushButton("Report / Fill…")
+        self.flamp_fill_request.setEnabled(False)
+        self.flamp_fill_request.setToolTip("Load a FLAMP report (missing blocks, PREAMBLE, or CONFIRMED) into the Data transmit box")
+        self.flamp_fill_request.clicked.connect(self._prepare_flamp_fill_request)
         row.addWidget(self.flamp_save)
         row.addWidget(self.flamp_clear)
+        row.addWidget(self.flamp_fill_request)
         row.addStretch()
         layout.addLayout(row)
         return page
@@ -447,6 +551,7 @@ class MainWindow(QMainWindow):
         transfer = self._selected_flamp()
         self.flamp_save.setEnabled(bool(transfer and transfer["ready"]))
         self.flamp_clear.setEnabled(transfer is not None)
+        self.flamp_fill_request.setEnabled(transfer is not None)
         if transfer:
             detail = "%s · %s" % (transfer["filename"], transfer["status"])
             if transfer["sender"]:
@@ -489,6 +594,30 @@ class MainWindow(QMainWindow):
         transfer = self._selected_flamp()
         if transfer:
             self.service.clear_flamp(transfer["id"])
+
+    def _prepare_flamp_fill_request(self):
+        transfer = self._selected_flamp()
+        if not transfer:
+            return
+        self._normalize_callsign()
+        try:
+            text = format_fill_request(transfer, self.data_callsign.text())
+        except ValueError as error:
+            self.flamp_status.setText(str(error))
+            if "callsign" in str(error).lower():
+                self._select_tab("Data")
+                self.data_callsign.setFocus()
+            return
+        self.data_tx_text.setPlainText(text)
+        self.data_status.setText("FLAMP report loaded — review and click Transmit")
+        self._select_tab("Data")
+        self._update_data_tx_controls()
+
+    def _select_tab(self, title):
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index) == title:
+                self.tabs.setCurrentIndex(index)
+                return
 
     def _build_receive_filter_box(self):
         box = QGroupBox("Computer receive audio filters")
@@ -1238,6 +1367,8 @@ class MainWindow(QMainWindow):
         self.data_sweetspot.setValue(s.value("data_sweetspot_hz", 1500, type=float))
         self.data_squelch.setChecked(s.value("data_squelch", True, type=bool))
         self.data_threshold.setValue(s.value("data_threshold", 20, type=int))
+        self.data_callsign.setText(str(s.value("data_callsign", "")).strip().upper())
+        self.data_txid.setChecked(s.value("data_txid", False, type=bool))
         default_flamp = str(Path(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation))
                             / "IcomRemote" / "Received")
         self.flamp_directory.setText(s.value("flamp_directory", default_flamp))
@@ -1309,6 +1440,8 @@ class MainWindow(QMainWindow):
         s.setValue("data_sweetspot_hz", self.data_sweetspot.value())
         s.setValue("data_squelch", self.data_squelch.isChecked())
         s.setValue("data_threshold", self.data_threshold.value())
+        s.setValue("data_callsign", self.data_callsign.text().strip().upper())
+        s.setValue("data_txid", self.data_txid.isChecked())
         s.setValue("flamp_directory", self.flamp_directory.text())
         s.setValue("flamp_auto_save", self.flamp_auto_save.isChecked())
         s.setValue("host", self.host.text().strip())
@@ -1412,6 +1545,7 @@ class MainWindow(QMainWindow):
         self.low_tune_btn.setEnabled(on and self.radio.low_tune_supported)
         self.powered_tune_btn.setEnabled(on and self.radio.low_tune_supported)
         self._refresh_mod_controls()
+        self._update_data_tx_controls()
 
     # ================================================================== tuning
     def _show_rig(self, st):
@@ -1429,6 +1563,7 @@ class MainWindow(QMainWindow):
         self.width_label.setText(("%.1f kHz" % (w / 1000.0)) if w else "")
         if st.mode and st.mode not in BASE_MODES:
             self.statusBar().showMessage("Radio is in %s (not offered here)" % st.mode, 5000)
+        self._update_data_tx_controls()
 
     def _step_changed(self, *_):
         self.freq.setSingleStep((self.step.currentData() or 1000) / 1000.0)
@@ -2008,6 +2143,10 @@ class MainWindow(QMainWindow):
             self._show_flamp_transfers(payload)
         elif kind == "flamp_status":
             self.flamp_status.setText(payload)
+        elif kind == "data_tx":
+            self._data_tx_active = bool(payload.get("active"))
+            self.data_status.setText(payload.get("message", ""))
+            self._update_data_tx_controls()
         elif kind in ("data_state", "data_text", "data_quality"):
             session = payload["session"]
             if session < self._data_session:
@@ -2021,6 +2160,11 @@ class MainWindow(QMainWindow):
                                       or self.data_quality.value() >= self.data_threshold.value() else "Closed")
             else:
                 self._data_active = payload["active"]
+                detected = payload.get("mode")
+                if payload.get("state") == "receiving" and detected in TX_MODES:
+                    self._data_detected_mode = detected
+                elif not self._data_active:
+                    self._data_detected_mode = None
                 if (self.data_mode.currentText() == "Auto (RSID)"
                         and payload.get("state") == "receiving" and "sweetspot_hz" in payload):
                     self.data_sweetspot.setValue(payload["sweetspot_hz"])
@@ -2033,6 +2177,7 @@ class MainWindow(QMainWindow):
                     self.data_quality.setValue(0)
                     self.data_gate.setText("Closed" if self.data_squelch.isChecked() else "Open")
                 self.data_status.setText(payload["message"])
+                self._update_data_tx_controls()
         elif kind == "receive_filter":
             self._show_rig(self.radio.rig)
         elif kind == "dsp":
@@ -2188,6 +2333,7 @@ class MainWindow(QMainWindow):
 
         if kind in ("dsp", "rig", "radio", "connected", "power", "ptt", "tx", "tuning", "tuner", "low_tune"):
             self._show_dsp()
+            self._update_data_tx_controls()
         if kind in ("status", "connected", "stopped", "power"):
             self._refresh_connection_state()
 

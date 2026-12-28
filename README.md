@@ -9,7 +9,8 @@ IC-7300MK2 or IC-705 over the radio's built-in LAN or WLAN connection.
 Receive and transmit voice, route audio to speakers or third-party programs
 such as fldigi and WSJT-X, record received audio, and control the radio through
 Hamlib or a local HTTP API. The client also adds receive audio filtering,
-fldigi-compatible digital-mode reception, and FLAMP file and message handling.
+fldigi-compatible digital-mode reception and transmit, and FLAMP file and
+message handling.
 
 The author uses this project every day to participate in Air Force MARS nets
 from remote sites, working both voice and digital traffic through the station's
@@ -36,13 +37,15 @@ No private traffic or real login credentials are shown.*
 - Records received audio as WAV or AAC in M4A/MP4 containers.
 - Provides radio DSP controls on the IC-7300MK2 and computer bandpass/notch
   filters for received audio.
-- Decodes MFSK16, MFSK32, MFSK64, and Contestia 4-250, with RSID Auto detection.
-- Receives FLAMP files, retains valid blocks across repeats, and saves completed
-  transfers automatically or on request.
+- Decodes and transmits MFSK16, MFSK32, MFSK64, and Contestia 4-250, with
+  RSID Auto detection and optional TxID.
+- Receives FLAMP files, retains valid blocks across repeats, generates
+  standard FLAMP missing-block / preamble / confirmation reports, and saves
+  completed transfers automatically or on request.
 - Follows the system light or dark appearance, or uses a chosen colour theme.
 
-The built-in digital features are receive-only. Programs such as fldigi,
-WSJT-X, or MS-DMT can provide transmit audio and use the client's rig control.
+Programs such as fldigi, WSJT-X, or MS-DMT can also provide transmit audio
+and use the client's rig control.
 
 ## Contents
 
@@ -118,7 +121,7 @@ MinGW GCC.
 ```sh
 git clone https://github.com/jeffreycentex/icom-remote-client-next.git
 cd icom-remote-client-next
-git checkout v2.0.1
+git checkout v2.1
 python -m venv .venv
 ```
 
@@ -499,7 +502,13 @@ THOR is deferred.
    Radio tab.
 3. Click **Start decoding**. Readable text appears with a decoder-quality
    meter and Open/Closed squelch indicator.
-4. Use **Stop decoding** to stop or **Clear text** to clear the display.
+4. Use **Stop decoding** to stop or **Clear RX** to clear the display.
+5. To transmit a net check-in or message directly from the **Data** tab,
+   enter your **Callsign** (mandatory), select a DATA mode on the radio
+   (such as `USB-D`), type your text in the transmit box, optionally tick
+   **TxID** to prepend an RSID burst, and click **Transmit** (or **Abort TX**
+   to stop immediately). Outgoing messages automatically end with
+   `de <CALLSIGN>` and do not require an external virtual TX audio cable.
 
 Decoder squelch starts enabled at threshold 20. Adjust it while decoding
 without restarting the modem. Received backspaces are honored and text
@@ -530,6 +539,11 @@ The table shows filename, received/total blocks, missing block numbers,
 transfer ID, and status. Valid blocks survive repeated transmissions and Data
 decoder restarts. Later blocks fill gaps in the original transfer. Compatible
 duplicates are ignored; conflicting metadata or block contents are reported.
+
+**Report / Fill…** loads a standard FLAMP `<MISSING>` report (missing block
+numbers, `PREAMBLE` if headers are missing, or `CONFIRMED` when complete)
+into the **Data** tab's transmit box using your callsign so you can review
+it and click **Transmit**.
 
 **Clear selected transfer** discards its retained blocks. Partial transfers
 are held in memory until the application closes. Completed files already saved

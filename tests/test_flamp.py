@@ -163,3 +163,44 @@ class TestFlamp(unittest.TestCase):
                 worker.close()
             self.assertEqual([path.name for path in Path(directory).iterdir()], ["message.txt"])
             self.assertEqual((Path(directory) / "message.txt").read_bytes(), b"Verified file body\n" * 10)
+
+    def test_format_fill_request(self):
+        from icomremote.flamp import format_fill_request
+        # 1. Missing data blocks (exact FLAMP spec vector: {0EE2}1 2 3  -> len 12, CRC 8793)
+        missing_info = {
+            "id": "0EE2", "filename": "Fox.txt", "has_file": True, "sender": "NCS",
+            "total": 4, "missing_blocks": [1, 2, 3], "missing_count": 3,
+        }
+        self.assertEqual(
+            format_fill_request(missing_info, "s0mcal"),
+            "DE S0MCAL\nFile : Fox.txt\n<MISSING 12 8793>{0EE2}1 2 3 \nDE S0MCAL K\n",
+        )
+        # 2a. Missing header (no FILE -> File : Unassigned, PREAMBLE -> len 14, CRC FB42)
+        no_file = {
+            "id": "0EE2", "filename": "(waiting for FILE)", "has_file": False, "sender": "",
+            "total": None, "missing_blocks": [], "missing_count": 0,
+        }
+        self.assertEqual(
+            format_fill_request(no_file, "S0MCAL"),
+            "DE S0MCAL\nFile : Unassigned\n<MISSING 14 FB42>{0EE2}PREAMBLE\nDE S0MCAL K\n",
+        )
+        # 2b. Missing SIZE or ID with filename present -> PREAMBLE
+        no_sender = {
+            "id": "0EE2", "filename": "Fox.txt", "has_file": True, "sender": "",
+            "total": 4, "missing_blocks": [1], "missing_count": 1,
+        }
+        self.assertEqual(
+            format_fill_request(no_sender, "S0MCAL"),
+            "DE S0MCAL\nFile : Fox.txt\n<MISSING 14 FB42>{0EE2}PREAMBLE\nDE S0MCAL K\n",
+        )
+        # 3. Complete receipt confirmation (CONFIRMED -> len 15, CRC 107D)
+        complete = {
+            "id": "0EE2", "filename": "Fox.txt", "has_file": True, "sender": "NCS",
+            "total": 4, "missing_blocks": [], "missing_count": 0,
+        }
+        self.assertEqual(
+            format_fill_request(complete, "S0MCAL"),
+            "DE S0MCAL\nFile : Fox.txt\n<MISSING 15 107D>{0EE2}CONFIRMED\nDE S0MCAL K\n",
+        )
+        with self.assertRaisesRegex(ValueError, "Callsign"):
+            format_fill_request(missing_info, "")

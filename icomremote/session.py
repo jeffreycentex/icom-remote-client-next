@@ -186,6 +186,9 @@ class RadioSession:
         self._low_tune_task = None
         self._low_tune_stop = False
         self._low_tune_keyed = False
+        self._data_tx_task = None
+        self._data_tx_stop = False
+        self._data_tx_keyed = False
         # power: "on", "standby" (network up, CI-V silent) or None (unknown)
         self.power = None
         self.remote_power_setting = None   # 1A 05 01 09 value, None = unknown
@@ -414,6 +417,9 @@ class RadioSession:
             if self._low_tune_task is not None:
                 self.stop_low_tune()
                 await self._low_tune_task
+            if self._data_tx_task is not None:
+                self.stop_data_tx()
+                await self._data_tx_task
             # Unkey and put radio settings back while the serial stream may still work.
             if serial is not None and not serial.closed:
                 try:
@@ -874,7 +880,7 @@ class RadioSession:
     def control_tune(self, freq_hz=None, mode=None, data=None, filt=None):
         """Validate and apply a complete service tuning request atomically."""
         self._require_on()
-        if self.ptt or self.tx or self._keyed or self._keying or self.low_tuning:
+        if self.ptt or self.tx or self._keyed or self._keying or self.low_tuning or self.data_tx_active:
             raise PttRefused("the radio is transmitting")
         if self._tuning or self.tuner == civ.TUNER_TUNING:
             raise PttRefused("the antenna tuner is tuning")
@@ -1042,7 +1048,7 @@ class RadioSession:
     def dsp_ready(self):
         return (self.dsp_supported and self._connected and self.power == "on"
                 and not (self.ptt or self.tx or self._keyed or self._keying
-                         or self.low_tuning or self.mod_change_active or self._tuning or self.tuner == civ.TUNER_TUNING))
+                         or self.low_tuning or self.data_tx_active or self.mod_change_active or self._tuning or self.tuner == civ.TUNER_TUNING))
 
     def _read_dsp(self):
         fields = civ.dsp_fields(self.rig.mode)
@@ -1161,6 +1167,9 @@ class RadioSession:
             if self.low_tuning:
                 self.stop_low_tune()
                 await self._low_tune_task
+            if self.data_tx_active:
+                self.stop_data_tx()
+                await self._data_tx_task
             self._stop_tune()
             self._unkey(reason="Unkeyed: changing transmit audio source")
             a = self.civ_address
@@ -1223,6 +1232,11 @@ class RadioSession:
             if on:
                 raise PttRefused("Low Power Tune is active")
             self.stop_low_tune()
+            return
+        if self.data_tx_active:
+            if on:
+                raise PttRefused("Digital transmit is active")
+            self.stop_data_tx()
             return
         if on:
             why = self.ptt_refusal(voice_ok)
@@ -1374,6 +1388,7 @@ class RadioSession:
             self._audio.require_audio = state == "on"
         if state == "standby":
             self.stop_low_tune()
+            self.stop_data_tx()
             self.dsp.clear()
             self._emit("dsp", {})
             self._rec_gap_pending = True
@@ -1423,6 +1438,9 @@ class RadioSession:
             self.stop_low_tune()
             if self._low_tune_task is not None:
                 await self._low_tune_task
+            self.stop_data_tx()
+            if self._data_tx_task is not None:
+                await self._data_tx_task
             self._stop_tune()
             self._unkey()
             await self._finish_mod_setup()
@@ -1473,7 +1491,7 @@ class RadioSession:
         self._require_on()
         if not civ.has_tuner(self._model):
             raise PttRefused("TUNE: the %s has no antenna tuner command" % self._model)
-        if self.ptt or self._keyed or self.low_tuning or self.mod_change_active:
+        if self.ptt or self._keyed or self.low_tuning or self.data_tx_active or self.mod_change_active:
             raise PttRefused("TUNE refused: transmitting or changing audio source")
         if self._tuning:
             return
@@ -1488,12 +1506,131 @@ class RadioSession:
     def low_tuning(self):
         return self._low_tune_task is not None
 
+    @property
+    def data_tx_active(self):
+        return self._data_tx_task is not None
+
+    @session_command
+    def start_data_tx(self, frames, label=""):
+        """Transmit pre-rendered 20 ms 48 kHz mono PCM frames in DATA mode."""
+        if not frames:
+            raise PttRefused("No digital audio to transmit")
+        if self.mod_change_active:
+            raise PttRefused("transmit audio source is changing")
+        if not self._connected:
+            raise PttRefused("not connected to the radio")
+        if self.power != "on":
+            raise PttRefused("the radio is not powered on")
+        if not self.rig.mode:
+            raise PttRefused("the radio's mode is not known yet")
+        if self._tuning or self.tuner == civ.TUNER_TUNING:
+            raise PttRefused("the antenna tuner is tuning")
+        if self.low_tuning or self.data_tx_active or self.ptt or self.tx or self._keying or self._keyed:
+            raise PttRefused("the radio is already transmitting")
+        if not self.rig.data:
+            raise PttRefused("digital transmit requires a DATA mode (USB-D, LSB-D, AM-D, FM-D); "
+                             "the radio is in %s" % self.rig.mode_label)
+        m = self.mods["data_mod"]
+        if m.get("item") is not None and m["value"] is not None and m["value"] != self._lan:
+            raise PttRefused("DATA MOD is %s, not LAN" % self._mod_name(m["value"]))
+        if self._audio is None or self._audio.closed:
+            raise PttRefused("digital transmit requires the radio audio stream")
+        duration = len(frames) * 0.02
+        if duration > self.ptt_timeout:
+            raise PttRefused("message (%.0f s) exceeds PTT timeout (%.0f s)" % (duration, self.ptt_timeout))
+        self._data_tx_stop = False
+        self._data_tx_task = self._loop.create_task(self._run_data_tx(list(frames), str(label or "digital")))
+        self._emit("data_tx", {"active": True, "label": label, "seconds": duration,
+                               "message": "Starting transmit (%s)…" % (label or "digital")})
+
+    @session_command
+    def stop_data_tx(self):
+        if self.data_tx_active:
+            self._data_tx_stop = True
+            if self._data_tx_keyed and self._loop is not None:
+                self._loop.call_soon_threadsafe(self._tx_civ, civ.set_ptt(self.civ_address, False))
+
+    async def _run_data_tx(self, frames, label):
+        a = self.civ_address
+        total_s = len(frames) * 0.02
+        status, is_error = "Transmit complete (%s)" % label, False
+        try:
+            deadline = time.monotonic() + MODS_SETUP_WAIT
+            while self._mods_ready is None and not self._data_tx_stop and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if self._data_tx_stop:
+                status = "Transmit aborted"
+                return
+            m = self.mods["data_mod"]
+            if m.get("item") is not None:
+                v = m["value"]
+                if v is None:
+                    raise PttRefused("DATA MOD could not be read from the radio")
+                if v != self._lan:
+                    raise PttRefused("DATA MOD is %s, not LAN" % self._mod_name(v))
+            r = await self._civ_ask(civ.read_data_mode(a), lambda k, v: k == "reply" and v == "data", urgent=True)
+            if self._data_tx_stop:
+                status = "Transmit aborted"
+                return
+            dec = self._decoder
+            if r is None or dec is None:
+                raise PttRefused("the radio did not confirm its DATA mode")
+            if not dec.state.data:
+                raise PttRefused("the radio reports %s, not a DATA mode" % dec.state.mode_label)
+            if self._audio is None or self._audio.closed:
+                raise PttRefused("radio audio stream is closed")
+            self._data_tx_keyed = True
+            self._tx_civ(civ.set_ptt(a, True))
+            self._tx_civ(civ.read_ptt(a))
+            self._emit("ptt", True)
+            self._emit("data_tx", {"active": True, "label": label, "seconds": total_s,
+                                   "message": "Transmitting %s (%.1f s)…" % (label, total_s)})
+            log.info("Digital TX on (%s, %d frames, %.1f s)", label, len(frames), total_s)
+            start_t = self._loop.time()
+            tx_deadline = start_t + self.ptt_timeout
+            sent = 0
+            for index, frame in enumerate(frames):
+                if self._data_tx_stop:
+                    status = "Transmit aborted"
+                    break
+                if self._loop.time() >= tx_deadline:
+                    status, is_error = "Unkeyed: PTT timeout (%.0f s)" % self.ptt_timeout, True
+                    break
+                if not self.rig.data:
+                    status, is_error = "Unkeyed: the radio left DATA mode", True
+                    break
+                if self._audio is None or self._audio.closed:
+                    status, is_error = "Transmit interrupted: audio stream closed", True
+                    break
+                self._audio.send_frame(frame)
+                sent += 1
+                next_t = start_t + (index + 1) * 0.02
+                wait = next_t - self._loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            log.info("Digital TX off (%s, %d/%d frames sent)", label, sent, len(frames))
+        except PttRefused as exc:
+            status, is_error = "Transmit refused: " + str(exc), True
+        except (StreamError, OSError):
+            log.exception("Digital TX connection failed")
+            status, is_error = "Transmit interrupted by a connection error", True
+        finally:
+            if self._data_tx_keyed:
+                self._data_tx_keyed = False
+                self._tx_civ(civ.set_ptt(a, False))
+                self._tx_civ(civ.read_ptt(a))
+                self._emit("ptt", False)
+            self._data_tx_task = None
+            self._data_tx_stop = False
+            self._emit("data_tx", {"active": False, "label": label, "message": status, "error": is_error})
+            self._status(status, "error" if is_error else "info")
+
     @session_command
     def start_low_tune(self, powered=False):
         self._require_on()
         if not self.low_tune_supported:
             raise PttRefused("Low Power Tune is available on the IC-7300MK2")
-        if self.low_tuning or self.ptt or self.tx or self._keying or self._keyed:
+        if self.low_tuning or self.data_tx_active or self.ptt or self.tx or self._keying or self._keyed:
             raise PttRefused("Low Power Tune requires the radio to be receiving")
         if self.mod_change_active or self._tuning or self.tuner == civ.TUNER_TUNING or self._mods_ready is not True:
             raise PttRefused("Wait for radio setup or antenna tuning to finish")
@@ -1611,7 +1748,7 @@ class RadioSession:
     @session_command
     def set_tuner_enabled(self, enabled):
         self._require_on()
-        if not civ.has_tuner(self._model) or self.low_tuning or self.mod_change_active or self.ptt or self.tx or self._keyed:
+        if not civ.has_tuner(self._model) or self.low_tuning or self.data_tx_active or self.mod_change_active or self.ptt or self.tx or self._keyed:
             raise PttRefused("Tuner switching requires receive and a supported tuner")
         val = civ.TUNER_ON if enabled else civ.TUNER_OFF
         self.tuner = val
@@ -1929,6 +2066,9 @@ class RadioSession:
             if self.low_tuning:
                 self.stop_low_tune()
                 await self._low_tune_task
+            if self.data_tx_active:
+                self.stop_data_tx()
+                await self._data_tx_task
             if self._keyed:
                 self._unkey(reason="Unkeyed: restoring DATA MOD")
             await self._finish_mod_setup()

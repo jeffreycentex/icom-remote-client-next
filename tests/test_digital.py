@@ -376,3 +376,94 @@ class TestNativeDigital(unittest.TestCase):
                 self.assertEqual(events[-1][1]["state"], "failed")
             finally:
                 sink.close()
+
+    def test_callsign_and_tx_message_formatting(self):
+        from icomremote.digital import format_tx_message, validate_callsign
+        self.assertEqual(validate_callsign(" k5xyz "), "K5XYZ")
+        self.assertEqual(validate_callsign("w1aw/5"), "W1AW/5")
+        for bad in ("", "   ", "AB", "12345", "NOCALL", "BAD CALL"):
+            with self.assertRaises(ValueError):
+                validate_callsign(bad)
+        self.assertEqual(format_tx_message("Jeff Austin TX", "k5xyz"), "Jeff Austin TX\nde K5XYZ\n")
+        self.assertEqual(format_tx_message("Jeff Austin TX de k5xyz", "K5XYZ"), "Jeff Austin TX de k5xyz\n")
+
+    def test_contestia_preserves_linefeeds(self):
+        from icomremote.digital import encode_digital_frames
+        frames, duration = encode_digital_frames(
+            "Contestia 4-250", 1500, "LINE ONE\nLINE TWO\nDE K5XYZ\n")
+        self.assertGreater(duration, 1.0)
+        pcm48 = np.frombuffer(b"".join(frames), dtype="<i2").astype(np.float32) / 32768.0
+        audio8 = StreamResampler(48000, 8000).process(pcm48)
+        audio8 = np.concatenate((audio8, np.zeros(24000, dtype=np.float32)))
+        result = subprocess.run([str(decoder_path()), "CONTESTIA4_250", "1500"],
+                                input=framed_audio(audio8), capture_output=True, check=True, timeout=30)
+        events = [json.loads(line) for line in result.stdout.splitlines()[1:]]
+        text = "".join(event.get("text", "") for event in events)
+        self.assertIn("LINE ONE\nLINE TWO\nDE K5XYZ", text)
+
+    def test_encode_digital_frames_roundtrip_and_txid(self):
+        from icomremote.digital import encode_digital_frames
+        for mode, engine in [("MFSK16", "MFSK16"), ("MFSK32", "MFSK32"),
+                             ("MFSK64", "MFSK64"), ("Contestia 4-250", "CONTESTIA4_250")]:
+            with self.subTest(mode=mode):
+                frames, duration = encode_digital_frames(
+                    mode, 1500, "NET CHECKIN DE K5XYZ\n", txid=True)
+                self.assertGreater(duration, 0.5)
+                pcm48 = np.frombuffer(b"".join(frames), dtype="<i2").astype(np.float32) / 32768.0
+                audio8 = StreamResampler(48000, 8000).process(pcm48)
+                detections = RsidDetector(8000).process(audio8)
+                self.assertIn(mode, [item[0] for item in detections])
+                audio8 = np.concatenate((audio8, np.zeros(24000, dtype=np.float32)))
+                result = subprocess.run([str(decoder_path()), engine, "1500"],
+                                        input=framed_audio(audio8), capture_output=True, check=True, timeout=30)
+                events = [json.loads(line) for line in result.stdout.splitlines()[1:]]
+                text = "".join(event.get("text", "") for event in events)
+                self.assertIn("NET CHECKIN DE K5XYZ", text)
+
+    def test_service_transmit_data_and_abort(self):
+        from tests.fake_rsba1 import FakeRadio
+        from icomremote.session import ConnectionSpec, PttRefused
+        from icomremote.service import ApiError
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            radio = FakeRadio(data=1).start()
+            service = IcomService(on_event=lambda *event: events.append(event),
+                                  state_dir=directory, start_ticker=False)
+            service.configure_transmit(manage_data_mod=False, manage_data_off_mod=False)
+            try:
+                ports = radio.ports
+                service.connect(ConnectionSpec("127.0.0.1", "beer", "beerbeer",
+                                                ports["control"], ports["serial"], ports["audio"]))
+                end = time.monotonic() + 5
+                while (not service.radio.connected or service.radio.power != "on"
+                       or not service.radio.rig.data) and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertTrue(service.radio.rig.data)
+                # Works without any PortAudio TX input device selected.
+                res = service.transmit_data("MFSK64", 1500, "TEST CHECKIN", "K5XYZ")
+                self.assertIn("de K5XYZ", res["message"])
+                # Tune must be refused while digital TX is active.
+                end = time.monotonic() + 3
+                while not service.radio.data_tx_active and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertTrue(service.radio.data_tx_active)
+                with self.assertRaises(ApiError) as cm:
+                    service.tune(freq_hz=7075000)
+                self.assertEqual(cm.exception.code, "transmitting")
+                # Abort unkeys immediately.
+                service.abort_data_tx()
+                end = time.monotonic() + 3
+                while service.radio.data_tx_active and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertFalse(service.radio.data_tx_active)
+                self.assertFalse(service.radio.tx)
+                # Refused in plain USB (voice mode).
+                service.set_mode("USB", False)
+                end = time.monotonic() + 3
+                while service.radio.rig.data and time.monotonic() < end:
+                    time.sleep(0.02)
+                with self.assertRaises(PttRefused):
+                    service.transmit_data("MFSK64", 1500, "TEST", "K5XYZ")
+            finally:
+                service.shutdown()
+                radio.stop()

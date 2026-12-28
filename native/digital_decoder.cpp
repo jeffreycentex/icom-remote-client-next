@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdint>
 #include <algorithm>
+#include <string>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -24,18 +25,97 @@ double web_frequency();
 double web_metric();
 const unsigned char* kiwi_take_raw();
 int kiwi_raw_size();
+int web_tx_begin(const char* text, int live, double offset);
+int web_tx_step(int maximum);
+const float* web_tx_buffer();
+int web_tx_done();
+}
+static int parse_mode(const char* name) {
+    if (!std::strcmp(name, "MFSK16")) return 39;
+    if (!std::strcmp(name, "MFSK32")) return 40;
+    if (!std::strcmp(name, "MFSK64")) return 45;
+    if (!std::strcmp(name, "CONTESTIA4_250")) return 4;
+    return 0;
+}
+static int run_encode(const char* mode_name, const char* center_arg) {
+    const int mode = parse_mode(mode_name);
+    if (!mode) { std::fputs("Unsupported mode\n", stderr); return 2; }
+    errno = 0;
+    char* end = nullptr;
+    const double center = std::strtod(center_arg, &end);
+    if (errno || !end || *end || !std::isfinite(center) || center <= 0 || center >= 4000) {
+        std::fputs("Center must be between 0 and 4000 Hz\n", stderr); return 2;
+    }
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    std::string text;
+    char chunk[4096];
+    constexpr size_t max_text = 65536;
+    while (true) {
+        size_t got = std::fread(chunk, 1, sizeof(chunk), stdin);
+        if (got) {
+            if (text.size() + got > max_text) {
+                std::fputs("Transmit text exceeds 64 KB limit\n", stderr); return 2;
+            }
+            text.append(chunk, got);
+        }
+        if (got < sizeof(chunk)) break;
+    }
+    if (std::ferror(stdin)) return 4;
+    if (text.empty()) { std::fputs("Transmit text is empty\n", stderr); return 2; }
+    if (mode == 4) {
+        // Contestia's 6-bit alphabet encodes CR (13) as newline and drops LF (10).
+        std::string normalized;
+        normalized.reserve(text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\r') {
+                normalized.push_back('\r');
+                if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            } else if (text[i] == '\n') {
+                normalized.push_back('\r');
+            } else {
+                normalized.push_back(text[i]);
+            }
+        }
+        text.swap(normalized);
+    }
+    if (web_create(mode) != 8000) { std::fputs("Unexpected modem sample rate\n", stderr); return 3; }
+    web_set_option(0, 0);
+    web_set_option(1, 0);
+    web_set_frequency(center);
+    if (std::fabs(web_frequency() - center) > 0.01) {
+        std::fputs("Sweetspot would clip the selected mode's audio passband\n", stderr); return 2;
+    }
+    if (web_tx_begin(text.c_str(), 0, 0) != 8000) {
+        std::fputs("Transmit is not supported for this mode\n", stderr); return 3;
+    }
+    // Cap output at 180 seconds of 8 kHz audio to bound runaway transmissions.
+    size_t total_samples = 0;
+    constexpr size_t max_samples = 8000 * 180;
+    while (!web_tx_done()) {
+        int count = web_tx_step(4096);
+        if (count < 0) { std::fputs("Modem transmit overflow\n", stderr); return 4; }
+        if (count == 0) continue;
+        total_samples += static_cast<size_t>(count);
+        if (total_samples > max_samples) {
+            std::fputs("Encoded transmission exceeds 180 seconds\n", stderr); return 2;
+        }
+        if (std::fwrite(web_tx_buffer(), sizeof(float), static_cast<size_t>(count), stdout)
+            != static_cast<size_t>(count)) return 4;
+    }
+    return std::fflush(stdout) ? 4 : 0;
 }
 int main(int argc, char** argv) {
+    if (argc == 4 && !std::strcmp(argv[1], "--encode"))
+        return run_encode(argv[2], argv[3]);
     if (argc != 3) {
-        std::fputs("Usage: kiwi-data-decoder MODE CENTER_HZ\n", stderr);
+        std::fputs("Usage: icom-data-decoder [--encode] MODE CENTER_HZ\n", stderr);
         return 2;
     }
-    int mode = 0;
-    if (!std::strcmp(argv[1], "MFSK16")) mode = 39;
-    else if (!std::strcmp(argv[1], "MFSK32")) mode = 40;
-    else if (!std::strcmp(argv[1], "MFSK64")) mode = 45;
-    else if (!std::strcmp(argv[1], "CONTESTIA4_250")) mode = 4;
-    else { std::fputs("Unsupported mode\n", stderr); return 2; }
+    const int mode = parse_mode(argv[1]);
+    if (!mode) { std::fputs("Unsupported mode\n", stderr); return 2; }
     errno = 0;
     char* end = nullptr;
     const double center = std::strtod(argv[2], &end);

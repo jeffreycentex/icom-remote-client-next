@@ -597,6 +597,38 @@ class TestGui(unittest.TestCase):
         self.assertEqual(w.settings.value("theme"), "system")
         self.assertFalse(hasattr(w, "theme_combo"))
 
+    def test_data_tx_callsign_and_flamp_fill_request(self):
+        w = self.w
+        p = self.radio.ports
+        w.service.connect(ConnectionSpec("127.0.0.1", "beer", "beerbeer",
+                                         p["control"], p["serial"], p["audio"]))
+        self.assertTrue(self.pump_until(lambda: w.radio.connected and w.radio.power == "on"))
+        w.service.set_mode("USB", True)
+        self.assertTrue(self.pump_until(lambda: w.radio.rig.data))
+        w.data_mode.setCurrentText("Contestia 4-250")
+        w.data_tx_text.setPlainText("Jeff Austin TX")
+        # Callsign is mandatory: Transmit stays disabled without it.
+        w.data_callsign.setText("")
+        self.assertFalse(w.data_tx_send.isEnabled())
+        w.data_callsign.setText("k5xyz")
+        w._normalize_callsign()
+        self.assertEqual(w.data_callsign.text(), "K5XYZ")
+        self.assertTrue(w.data_tx_send.isEnabled())
+        # FLAMP Fill request loads into Data TX box and switches to Data tab.
+        w._show_flamp_transfers([{
+            "id": "A1B2", "filename": "net.txt", "sender": "NCS",
+            "received": 2, "total": 4, "missing": "2, 4",
+            "missing_blocks": [2, 4], "missing_count": 2,
+            "status": "Receiving", "ready": False, "path": "",
+        }])
+        self.assertTrue(w.flamp_fill_request.isEnabled())
+        w._prepare_flamp_fill_request()
+        self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), "Data")
+        tx_text = w.data_tx_text.toPlainText()
+        self.assertIn("<MISSING ", tx_text)
+        self.assertIn("{A1B2}2 4 ", tx_text)
+        self.assertIn("DE K5XYZ K", tx_text)
+
 
 def tearDownModule():
     """Shut Qt down before Python finalizes: on CI (all three OSes) the test

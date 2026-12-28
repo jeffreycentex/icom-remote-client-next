@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import queue
+import re
 import subprocess
 import struct
 import sys
@@ -15,12 +16,118 @@ import numpy as np
 
 from .resample import StreamResampler
 from .audiofile import audio_file_blocks, local_audio_path
-from .rsid import RsidDetector
+from .rsid import RsidDetector, rsid_symbols
 
 # Nominal occupied audio widths. All four decoders consume mono 8000 Hz PCM.
 DATA_MODES = {"Auto (RSID)": 0, "MFSK16": 250, "MFSK32": 500, "MFSK64": 1000, "Contestia 4-250": 250}
+TX_MODES = ("MFSK16", "MFSK32", "MFSK64", "Contestia 4-250")
 ENGINE_MODES = {"Contestia 4-250": "CONTESTIA4_250"}
+RSID_TX_CODES = {"MFSK16": 57, "MFSK32": 147, "MFSK64": 620, "Contestia 4-250": 55}
+RSID_EXTENDED_PREFIX = 6
 DECODER_RATE = 8000
+_CALLSIGN_RE = re.compile(r"^[A-Z0-9][A-Z0-9/-]{1,14}[A-Z0-9]$")
+
+
+def validate_callsign(callsign):
+    """Validate and normalize a mandatory amateur radio callsign."""
+    call = str(callsign or "").strip().upper()
+    if not call:
+        raise ValueError("Callsign is required to transmit")
+    if (not _CALLSIGN_RE.fullmatch(call)
+            or not any(ch.isalpha() for ch in call)
+            or not any(ch.isdigit() for ch in call)):
+        raise ValueError("Enter a valid callsign (letters and digits, e.g. K5XYZ)")
+    return call
+
+
+def format_tx_message(text, callsign):
+    """Ensure a digital transmit message is non-empty and ends with 'de CALLSIGN'."""
+    call = validate_callsign(callsign)
+    body = str(text or "").strip()
+    if not body:
+        raise ValueError("Enter text to transmit")
+    if re.search(r"(?:^|\s)de\s+" + re.escape(call) + r"(?:\s+k)?\s*$", body, re.IGNORECASE):
+        return body + "\n"
+    return "%s\nde %s\n" % (body, call)
+
+
+def _rsid_burst_11025(code, center_hz, amplitude=0.5):
+    parts = []
+    phase = 0.0
+    for symbol in rsid_symbols(code):
+        freq = center_hz + (int(symbol) - 7) * 11025.0 / 1024.0
+        angles = phase + np.arange(1024, dtype=np.float64) * 2.0 * np.pi * freq / 11025.0
+        parts.append((amplitude * np.sin(angles)).astype(np.float32))
+        phase = float((angles[-1] + 2.0 * np.pi * freq / 11025.0) % (2.0 * np.pi))
+    return np.concatenate(parts)
+
+
+def synthesize_rsid(mode, center_hz, amplitude=0.5):
+    """Generate an 8 kHz float32 RSID preamble for a supported transmit mode."""
+    code = RSID_TX_CODES.get(mode)
+    if code is None:
+        raise ValueError("unsupported transmit mode: %s" % mode)
+    parts = []
+    if code == 620:
+        parts.append(_rsid_burst_11025(RSID_EXTENDED_PREFIX, center_hz, amplitude))
+        parts.append(np.zeros(4096, dtype=np.float32))
+    parts.append(_rsid_burst_11025(code, center_hz, amplitude))
+    parts.append(np.zeros(2205, dtype=np.float32))  # ~200 ms gap before modem start
+    return StreamResampler(11025, DECODER_RATE).process(np.concatenate(parts))
+
+
+def encode_digital_frames(mode, sweetspot_hz, text, *, txid=False,
+                          rate=48000, frame_samples=960, amplitude=0.55):
+    """Synthesize a digital transmission into 20 ms 48 kHz mono int16 PCM frames."""
+    if mode not in TX_MODES:
+        raise ValueError("Select a specific mode (%s) to transmit" % ", ".join(TX_MODES))
+    center = validate_data_mode(mode, sweetspot_hz)
+    payload = str(text or "")
+    if not payload.strip():
+        raise ValueError("Enter text to transmit")
+    # Lead with a newline so the receiver's sync/squelch settles before the first character.
+    if not payload.startswith(("\n", "\r")):
+        payload = "\n" + payload
+    executable = decoder_path()
+    if not executable.is_file():
+        raise RuntimeError("Digital modem engine is missing. Run python build_decoder.py "
+                           "or install a build that includes the decoder.")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    result = subprocess.run(
+        [str(executable), "--encode", ENGINE_MODES.get(mode, mode), str(center)],
+        input=payload.encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+        creationflags=flags,
+    )
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or "Digital encoder failed (exit %d)" % result.returncode)
+    raw = result.stdout
+    if len(raw) % 4 != 0 or not raw:
+        raise RuntimeError("Digital encoder produced invalid audio")
+    modem_audio = np.frombuffer(raw, dtype="<f4").copy()
+    lead = np.zeros(int(DECODER_RATE * 0.15), dtype=np.float32)
+    tail = np.zeros(int(DECODER_RATE * 0.15), dtype=np.float32)
+    parts = [lead]
+    if txid:
+        parts.append(synthesize_rsid(mode, center, amplitude=0.5))
+    parts.append(modem_audio)
+    parts.append(tail)
+    audio_8k = np.concatenate(parts)
+    audio = StreamResampler(DECODER_RATE, rate).process(audio_8k) * float(amplitude)
+    peak = np.abs(audio)
+    over = peak > 0.9
+    if over.any():
+        head = 0.1
+        audio[over] = np.sign(audio[over]) * (0.9 + head * np.tanh((peak[over] - 0.9) / head))
+    rem = len(audio) % frame_samples
+    if rem:
+        audio = np.concatenate((audio, np.zeros(frame_samples - rem, dtype=np.float32)))
+    pcm = np.clip(np.round(audio * 32767.0), -32768, 32767).astype("<i2")
+    frames = [pcm[i:i + frame_samples].tobytes() for i in range(0, len(pcm), frame_samples)]
+    duration = len(pcm) / float(rate)
+    return frames, duration
 
 
 def decoder_path():

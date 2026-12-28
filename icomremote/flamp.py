@@ -41,6 +41,32 @@ def crc16(data):
     return crc
 
 
+def format_fill_request(transfer, callsign):
+    """Build a standard FLAMP Report frame (missing blocks, PREAMBLE, or CONFIRMED)."""
+    from .digital import validate_callsign
+    call = validate_callsign(callsign)
+    if not transfer:
+        raise ValueError("Select a FLAMP transfer to report")
+    qid = str(transfer.get("id", "")).strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{4}", qid):
+        raise ValueError("Selected FLAMP transfer has an invalid ID")
+    has_file = transfer.get("has_file", bool(transfer.get("filename")
+                                             and transfer.get("filename") != "(waiting for FILE)"))
+    filename = transfer["filename"] if has_file else "Unassigned"
+    total = transfer.get("total")
+    sender = str(transfer.get("sender") or "").strip()
+    missing = list(transfer.get("missing_blocks") or ())
+    if not has_file or total is None or not sender:
+        report = "PREAMBLE"
+    elif missing:
+        report = " ".join(str(int(n)) for n in missing) + " "
+    else:
+        report = "CONFIRMED"
+    body = ("{%s}%s" % (qid, report)).encode("ascii")
+    frame = "<MISSING %d %04X>%s" % (len(body), crc16(body), body.decode("ascii"))
+    return "DE %s\nFile : %s\n%s\nDE %s K\n" % (call, filename, frame, call)
+
+
 def safe_filename(name, identifier):
     name = name.replace("\\", "/").rsplit("/", 1)[-1]
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name).strip(" .")
@@ -160,9 +186,10 @@ class Transfer:
         if len(missing) > 64:
             display += ", …"
         return {"id": self.identifier, "filename": self.filename or "(waiting for FILE)",
-                "sender": self.sender, "received": len(self.blocks), "total": count,
-                "missing": display, "missing_count": len(missing), "status": status,
-                "ready": self.payload is not None and not self.error,
+                "has_file": bool(self.filename), "sender": self.sender,
+                "received": len(self.blocks), "total": count,
+                "missing": display, "missing_blocks": missing, "missing_count": len(missing),
+                "status": status, "ready": self.payload is not None and not self.error,
                 "path": self.saved_path}
 
 

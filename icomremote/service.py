@@ -140,6 +140,19 @@ class IcomService:
         self._flamp.submit("clear", identifier)
 
     @command
+    def transmit_data(self, mode, sweetspot_hz, text, callsign, *, txid=False):
+        from .digital import encode_digital_frames, format_tx_message
+        message = format_tx_message(text, callsign)
+        frames, duration = encode_digital_frames(mode, sweetspot_hz, message, txid=bool(txid))
+        label = "%s @ %.1f Hz" % (mode, float(sweetspot_hz))
+        self.radio.start_data_tx(frames, label=label)
+        return {"message": message, "label": label, "seconds": duration}
+
+    def abort_data_tx(self):
+        # Safety stop submits straight to the radio loop, never behind queued commands.
+        return self.radio.stop_data_tx()
+
+    @command
     def connect(self, spec):
         return self.radio.connect(spec)
 
@@ -416,7 +429,7 @@ class IcomService:
             "tune": self.tune_info() if on else None,
             "s_meter_dbm": round(civ.s_meter_db(raw) + S9_DBM, 1) if receiving else None,
             "s_meter": civ.s_meter_text(civ.s_meter_db(raw)) if receiving else None,
-            "transmitting": bool(r.connected and (r.tx or r._keyed)),
+            "transmitting": bool(r.connected and (r.tx or r._keyed or r.data_tx_active)),
             "session": None,
             "recording": self.recording_info(),
             "audio_output": "card" in r._sinks,

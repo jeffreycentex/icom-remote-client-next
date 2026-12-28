@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.1 — 2026-12-27
+
+- Added built-in digital-mode transmit on the **Data** tab for **Contestia
+  4-250**, **MFSK16**, **MFSK32**, and **MFSK64**, using the bundled native
+  `fldigi-core` modem engine (`--encode` mode) with optional **TxID** (RSID
+  preamble) and **Abort TX** — no external fldigi or virtual TX audio cable
+  required.
+- Added a mandatory **Callsign** field on the **Data** tab (saved across
+  sessions); outgoing check-ins automatically end with `de <CALLSIGN>`.
+  Transmitting uses the existing DATA-mode PTT safety path (radio confirms
+  DATA mode before keying, respects PTT timeout, and blocks `/tune` while on
+  air).
+- Added **Report / Fill…** on the **FLAMP** tab to load a standard FLAMP
+  `<MISSING>` report into the Data transmit box for review before sending:
+  missing data blocks, `PREAMBLE` when headers are missing, or `CONFIRMED`
+  when complete.
+- Fixed Contestia RX linefeeds (`\r` → `\n` without doubling `\r\n`, keeping
+  raw FLAMP octets untouched) and normalized Contestia TX newlines (`\n` →
+  `\r`).
+- Fixed the macOS audio-file picker filter on the **Data** tab so `.wav`
+  recordings are selectable directly.
+
 ## v2.0.1 — 2026-12-20
 
 - Renamed the window title and header to **Icom Remote** (settings and state
