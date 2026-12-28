@@ -429,16 +429,16 @@ class TestNativeDigital(unittest.TestCase):
             radio = FakeRadio(data=1).start()
             service = IcomService(on_event=lambda *event: events.append(event),
                                   state_dir=directory, start_ticker=False)
-            service.configure_transmit(manage_data_mod=False, manage_data_off_mod=False)
             try:
                 ports = radio.ports
                 service.connect(ConnectionSpec("127.0.0.1", "beer", "beerbeer",
                                                 ports["control"], ports["serial"], ports["audio"]))
                 end = time.monotonic() + 5
                 while (not service.radio.connected or service.radio.power != "on"
-                       or not service.radio.rig.data) and time.monotonic() < end:
+                       or not service.radio.rig.data or service.radio._mods_ready is not True) and time.monotonic() < end:
                     time.sleep(0.02)
                 self.assertTrue(service.radio.rig.data)
+                self.assertTrue(service.radio._mods_ready)
                 # Works without any PortAudio TX input device selected.
                 res = service.transmit_data("MFSK64", 1500, "TEST CHECKIN", "K5XYZ")
                 self.assertIn("de K5XYZ", res["message"])
