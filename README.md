@@ -121,7 +121,7 @@ MinGW GCC.
 ```sh
 git clone https://github.com/jeffreycentex/icom-remote-client-next.git
 cd icom-remote-client-next
-git checkout v2.1
+git checkout v2.2
 python -m venv .venv
 ```
 

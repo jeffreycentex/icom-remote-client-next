@@ -1433,6 +1433,16 @@ class MainWindow(QMainWindow):
             self.audio_enable.setChecked(True)
         if s.value("monitor_enable", False, type=bool) and self.monitor_device.currentData():
             self.monitor_enable.setChecked(True)
+        for widget in (self.host, self.user, self.password):
+            widget.textChanged.connect(self._sync_saved_connection)
+        self.profile.currentIndexChanged.connect(self._sync_saved_connection)
+        self._sync_saved_connection()
+
+    def _sync_saved_connection(self, *_):
+        host, user = self.host.text().strip(), self.user.text().strip()
+        spec = (ConnectionSpec(host, user, self.password.text(), civ_address=self.profile.currentData())
+                if host and user else None)
+        self.service.set_saved_connection(spec)
 
     def _save_settings(self):
         s = self.settings
@@ -2143,6 +2153,21 @@ class MainWindow(QMainWindow):
             self._show_flamp_transfers(payload)
         elif kind == "flamp_status":
             self.flamp_status.setText(payload)
+        elif kind == "flamp_config":
+            self.flamp_directory.blockSignals(True)
+            self.flamp_directory.setText(payload["directory"])
+            self.flamp_directory.blockSignals(False)
+            self.flamp_auto_save.blockSignals(True)
+            self.flamp_auto_save.setChecked(bool(payload["auto_save"]))
+            self.flamp_auto_save.blockSignals(False)
+        elif kind == "data_squelch":
+            self.data_squelch.blockSignals(True)
+            self.data_squelch.setChecked(bool(payload["squelch"]))
+            self.data_squelch.blockSignals(False)
+            self.data_threshold.blockSignals(True)
+            self.data_threshold.setValue(int(payload["threshold"]))
+            self.data_threshold.blockSignals(False)
+            self.data_threshold.setEnabled(self.data_squelch.isChecked())
         elif kind == "data_tx":
             self._data_tx_active = bool(payload.get("active"))
             self.data_status.setText(payload.get("message", ""))
@@ -2165,9 +2190,16 @@ class MainWindow(QMainWindow):
                     self._data_detected_mode = detected
                 elif not self._data_active:
                     self._data_detected_mode = None
-                if (self.data_mode.currentText() == "Auto (RSID)"
-                        and payload.get("state") == "receiving" and "sweetspot_hz" in payload):
-                    self.data_sweetspot.setValue(payload["sweetspot_hz"])
+                if (self._data_active and detected in DATA_MODES
+                        and self.data_mode.currentText() != "Auto (RSID)"
+                        and self.data_mode.currentText() != detected):
+                    self.data_mode.blockSignals(True)
+                    self.data_mode.setCurrentText(detected)
+                    self.data_mode.blockSignals(False)
+                if self._data_active and "sweetspot_hz" in payload:
+                    if (self.data_mode.currentText() != "Auto (RSID)"
+                            or payload.get("state") == "receiving"):
+                        self.data_sweetspot.setValue(payload["sweetspot_hz"])
                 self.data_start.setText("Stop decoding" if self._data_active else "Start decoding")
                 self.data_mode.setEnabled(not self._data_active)
                 self._data_mode_changed()

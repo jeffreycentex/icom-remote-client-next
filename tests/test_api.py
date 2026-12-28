@@ -257,9 +257,9 @@ class TestApi(ApiCase):
         code, r = self.call("POST", "/tune", {"freq_hz": 1, "freq_khz": 1})
         self.assertEqual((code, r["error"]["code"]), (400, "bad_request"))
         code, r = self.call("POST", "/connect", {"server": "radio"})
-        self.assertEqual((code, r["error"]["code"]), (404, "not_found"))
-        self.assertIn("window", r["error"]["message"])
-        self.assertEqual(self.call("POST", "/disconnect")[0], 404)
+        self.assertEqual((code, r["error"]["code"]), (400, "bad_request"))
+        code, r = self.call("POST", "/connect", {})
+        self.assertEqual((code, r["ok"], r["already_running"]), (200, True, True))
         self.assertEqual(self.call("GET", "/nope")[0], 404)
         self.assertEqual(self.call("GET", "/tune")[1]["error"]["code"], "method_not_allowed")
         self.assertEqual(self.call("POST", "/tune", raw="{x")[1]["error"]["code"], "bad_json")
@@ -277,6 +277,95 @@ class TestApi(ApiCase):
         code, r = self.call("GET", "/status", headers={"Host": "evil.example.com"})
         self.assertEqual((code, r["error"]["code"]), (403, "forbidden_host"))
         self.assertEqual(self.call("OPTIONS", "/tune")[0], 405)
+
+    def test_data_flamp_dsp_and_audio_endpoints(self):
+        from icomremote.digital import decoder_path
+        code, info = self.call("GET", "")
+        self.assertEqual(code, 200)
+        self.assertEqual(info["data_modes"], ["AUTO", "MFSK16", "MFSK32", "MFSK64", "CONTESTIA-4-250"])
+        self.assertTrue(info["capabilities"]["data"])
+        self.assertFalse(info["capabilities"]["tx"])
+
+        # Non-standard mode names are rejected strictly.
+        code, r = self.call("POST", "/data/start", {"mode": "Contestia 4/250"})
+        self.assertEqual((code, r["error"]["code"]), (400, "bad_request"))
+
+        # FLAMP configure and clear.
+        flamp_dir = os.path.join(self.tmp, "flamp_net")
+        code, r = self.call("POST", "/flamp/configure", {"dir": flamp_dir, "auto_save": True})
+        self.assertEqual((code, r["ok"]), (200, True))
+        self.assertEqual(r["flamp"]["directory"], os.path.abspath(flamp_dir))
+        code, r = self.call("POST", "/flamp/clear", {})
+        self.assertEqual((code, r["ok"]), (200, True))
+
+        # DSP computer receive filters + audio mute.
+        code, r = self.call("POST", "/dsp", {"notch_enabled": True, "notch_center": 1200, "notch_width": 40})
+        self.assertEqual((code, r["ok"], r["dsp"]["notch_enabled"]), (200, True, True))
+        code, r = self.call("POST", "/audio", {"mute": True})
+        self.assertEqual((code, r["ok"], r["audio"]["muted"]), (200, True, True))
+        self.assertTrue(self.call("GET", "/status")[1]["audio"]["muted"])
+        code, r = self.call("POST", "/audio", {"mute": False})
+        self.assertEqual((code, r["audio"]["muted"]), (200, False))
+
+        # Data start / squelch / text / stop (if native decoder is built).
+        if decoder_path().is_file():
+            log_path = os.path.join(self.tmp, "net_transcript.txt")
+            code, r = self.call("POST", "/data/start", {
+                "mode": "contestia-4-250", "sweetspot_hz": 1500,
+                "squelch": True, "threshold": 25, "log_path": log_path,
+            })
+            self.assertEqual((code, r["ok"]), (200, True))
+            self.assertEqual(r["data"]["mode"], "CONTESTIA-4-250")
+            self.assertEqual(r["data"]["sweetspot_hz"], 1500.0)
+            self.assertTrue(r["data"]["active"])
+            self.assertEqual(r["data"]["log_path"], log_path)
+
+            code, r = self.call("POST", "/data/squelch", {"squelch": False, "threshold": 10})
+            self.assertEqual((code, r["data"]["squelch"], r["data"]["threshold"]), (200, False, 10))
+
+            # Simulate decoded text arriving and verify /data/text + transcript file.
+            self.svc._on_data_event("data_text", {"session": self.svc._data_session, "text": "DE NCS CHECKIN\n"})
+            code, r = self.call("GET", "/data/text?since=0")
+            self.assertEqual((code, r["ok"]), (200, True))
+            self.assertIn("DE NCS CHECKIN\n", r["text"])
+            seq = r["seq"]
+            code, r2 = self.call("GET", "/data/text?since=%d" % seq)
+            self.assertEqual((code, r2["text"]), (200, ""))
+
+            code, r = self.call("POST", "/data/stop", {})
+            self.assertEqual((code, r["was_active"], r["data"]["active"]), (200, True, False))
+            with open(log_path, encoding="utf-8") as f:
+                self.assertIn("DE NCS CHECKIN\n", f.read())
+            code, r = self.call("POST", "/data/stop", {})
+            self.assertEqual((code, r["was_active"]), (200, False))
+
+        # Audio clip (recent + resampled 16 kHz WAV) and live stream.
+        import io as _io
+        import urllib.request
+        import wave as _wave
+        # Feed 1 second of 48 kHz mono audio into the session ring buffer.
+        pcm = (b"\x00\x10" * 4800)
+        for _ in range(10):
+            self.session._on_audio(pcm)
+        cl = ctl.ApiClient("127.0.0.1", self.api.port)
+        code, wav_bytes = cl.audio_clip(seconds=0.5, source="recent", raw=True, rate=16000)
+        self.assertEqual(code, 200)
+        with _wave.open(_io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 2, 16000))
+            self.assertGreater(wf.getnframes(), 4000)
+        # Live audio stream returns streaming WAV header + live PCM bytes.
+        stream_req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/v1/audio/stream?rate=16000&raw=true" % self.api.port)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(stream_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "audio/wav")
+            hdr = resp.read(44)
+            self.assertEqual(hdr[:4], b"RIFF")
+            self.assertEqual(hdr[8:12], b"WAVE")
+            self.session._on_audio(pcm)
+            chunk = resp.read(320)
+            self.assertEqual(len(chunk), 320)
 
     def test_ctl_client(self):
         out = io.StringIO()

@@ -1,5 +1,28 @@
 # Changelog
 
+## v2.2 — 2026-12-28
+
+- Expanded the local HTTP Remote Control API (`/api/v1`) and `ctl` CLI as a
+  shared contract across Icom Remote, KiwiSDR Remote, and future clients
+  (documented in `docs/API.md`):
+  - Standardized canonical digital mode tokens (`AUTO`, `MFSK16`, `MFSK32`,
+    `MFSK64`, `CONTESTIA-4-250`) and advertised `capabilities` and `data_modes`
+    in `GET /api/v1`.
+  - Added `POST /api/v1/data/start` (with optional `.txt` transcript logging),
+    `POST /api/v1/data/stop`, `POST /api/v1/data/squelch`, and
+    `GET /api/v1/data/text?since=<seq>`.
+  - Added `POST /api/v1/flamp/configure` and `POST /api/v1/flamp/clear`, plus
+    live `data`, `flamp`, and `audio` state in `GET /api/v1/status`.
+  - Added `POST /api/v1/dsp` (computer bandpass/notch and supported radio
+    NR/NB/manual notch) and `POST /api/v1/audio` (speaker/monitor mute without
+    affecting recording, Data decoding, or FLAMP).
+  - Added `GET /api/v1/audio/clip` (bounded mono 16-bit WAV from a 60 s
+    rolling ring buffer or live capture, `8000`/`16000`/`24000`/`48000` Hz)
+    and `GET /api/v1/audio/stream` (live streaming WAV with bounded queues).
+  - Added credential-free `POST /api/v1/connect` (with optional `wait`, using
+    the window's saved address/Keychain credentials) and
+    `POST /api/v1/disconnect`.
+
 ## v2.1 — 2026-12-27
 
 - Added built-in digital-mode transmit on the **Data** tab for **Contestia

@@ -17,6 +17,7 @@ import asyncio
 import collections
 import concurrent.futures
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -146,6 +147,12 @@ class RadioSession:
         self.freq_limits = freq_limits(None)
         self._sink_lock = threading.Lock()
         self._sinks = {}
+        self._audio_muted = False
+        self._audio_ring_raw = collections.deque()
+        self._audio_ring_dsp = collections.deque()
+        self._audio_ring_raw_bytes = 0
+        self._audio_ring_dsp_bytes = 0
+        self._audio_streams = {}         # queue -> raw_bool
         self._connected_at = None
         self.last_error = None           # what ended the last connection attempt
         self.failed = False              # gave up (bad login); None of the retries will help
@@ -296,6 +303,7 @@ class RadioSession:
         self._install_sink("card", None)
         self._install_sink("monitor", None)
         self.set_data_decoder(None)
+        self.close_audio_streams()
 
     def _thread_main(self, ready):
         with high_resolution_timer():
@@ -2078,6 +2086,60 @@ class RadioSession:
     def pending_restores(self):
         return self._store.pending()
 
+    @property
+    def audio_muted(self):
+        return self._audio_muted
+
+    def set_audio_mute(self, muted):
+        self._audio_muted = bool(muted)
+        self._emit("audio_mute", self._audio_muted)
+        return self._audio_muted
+
+    def recent_audio(self, seconds=10.0, raw=False):
+        """Return up to the last `seconds` of 48 kHz mono s16le PCM bytes."""
+        want_bytes = max(2, int(round(float(seconds) * SAMPLE_RATE)) * 2)
+        with self._sink_lock:
+            ring = self._audio_ring_raw if raw else self._audio_ring_dsp
+            chunks = list(ring)
+        if not chunks:
+            return b""
+        collected = []
+        total = 0
+        for chunk in reversed(chunks):
+            collected.append(chunk)
+            total += len(chunk)
+            if total >= want_bytes:
+                break
+        data = b"".join(reversed(collected))
+        return data[-want_bytes:] if len(data) > want_bytes else data
+
+    def subscribe_audio(self, raw=False, max_streams=4):
+        """Subscribe to live 48 kHz mono s16le PCM chunks (bounded queue)."""
+        q = queue.Queue(maxsize=64)
+        with self._sink_lock:
+            if len(self._audio_streams) >= max_streams:
+                raise RuntimeError("too many concurrent audio streams (max %d)" % max_streams)
+            self._audio_streams[q] = bool(raw)
+        return q
+
+    def unsubscribe_audio(self, q):
+        with self._sink_lock:
+            self._audio_streams.pop(q, None)
+
+    def close_audio_streams(self):
+        with self._sink_lock:
+            queues = list(self._audio_streams)
+            self._audio_streams.clear()
+        for q in queues:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except queue.Empty:
+                    pass
+
     # ------------------------------------------------------------------ audio
     def _on_audio(self, pcm):
         raw_samples = np.frombuffer(pcm, dtype="<i2")
@@ -2090,13 +2152,38 @@ class RadioSession:
                     self._data_decoder = None
                     self._status(str(error), "error")
         samples = self.receive_dsp.process(raw_samples)
+        dsp_pcm = samples.tobytes()
+        max_ring_bytes = 60 * SAMPLE_RATE * 2
         with self._sink_lock:
+            self._audio_ring_raw.append(pcm)
+            self._audio_ring_raw_bytes += len(pcm)
+            while self._audio_ring_raw_bytes > max_ring_bytes and self._audio_ring_raw:
+                self._audio_ring_raw_bytes -= len(self._audio_ring_raw.popleft())
+            self._audio_ring_dsp.append(dsp_pcm)
+            self._audio_ring_dsp_bytes += len(dsp_pcm)
+            while self._audio_ring_dsp_bytes > max_ring_bytes and self._audio_ring_dsp:
+                self._audio_ring_dsp_bytes -= len(self._audio_ring_dsp.popleft())
+            for q, is_raw in list(self._audio_streams.items()):
+                chunk = pcm if is_raw else dsp_pcm
+                try:
+                    q.put_nowait(chunk)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(chunk)
+                    except queue.Full:
+                        pass
             if "file" in self._sinks:
                 self._fill_recording_gap()
                 self._rec_last_audio = time.monotonic()
+            muted_samples = np.zeros_like(samples) if self._audio_muted else None
             for name, sink in list(self._sinks.items()):
                 try:
-                    sink.write(samples)
+                    out = muted_samples if (self._audio_muted and name in ("card", "monitor")) else samples
+                    sink.write(out)
                 except Exception as e:
                     log.exception("sink %s failed", name)
                     self._drop_sink(name, "Audio output '%s' stopped: %s" % (name, e))
