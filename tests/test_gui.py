@@ -475,7 +475,8 @@ class TestGui(unittest.TestCase):
         p = self.radio.ports
         w.radio.connect(ConnectionSpec("127.0.0.1", "beer", "beerbeer", p["control"], p["serial"], p["audio"]))
         self.assertTrue(self.pump_until(lambda: w.voice_arm.isEnabled() and
-                                        w.radio.mods["data_off_mod"]["value"] == 0x05))
+                                        w.radio.mods["data_off_mod"]["value"] == 0x05 and
+                                        "DATA OFF MOD: LAN (was MIC" in w.data_mod_label.text()))
         self.assertIn("DATA OFF MOD: LAN (was MIC", w.data_mod_label.text())
         w.radio.set_tx_device("fake-voice", 1.0)             # the one 'Audio from' input
         self.assertTrue(self.pump_until(lambda: "data" in w.radio._tx_sources and w.tx_level.value() > 0))
